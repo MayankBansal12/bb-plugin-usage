@@ -3,7 +3,7 @@ import { normalizeProviderId, resolvePricing, type PricingStatus } from "./lib/p
 // `codex-<name>` ids are emitted for extra Codex accounts whose CODEX_HOME
 // lives under ~/.codex-profiles/<name>, so each account stays a distinct agent
 // in grouping and filters instead of merging into "codex".
-export type AgentId = "codex" | "claude" | "copilot" | "dsh" | "devin" | "fx" | "grok" | "kilocode" | "opencode" | "pi" | "prime" | "antigravity" | "thaura" | `codex-${string}`;
+export type AgentId = "codex" | "claude" | "copilot" | "dsh" | "devin" | "fx" | "grok" | "kilocode" | "opencode" | "pi" | "prime" | "antigravity" | "thaura" | `codex-${string}` | `custom-${string}`;
 
 export type UsageRecord = {
   eventKey: string;
@@ -120,14 +120,14 @@ function lines(content: string) {
   return parsed;
 }
 
-function usageRecord(input: UsageInput, context: ParseContext): UsageRecord {
+export function usageRecord(input: UsageInput, context: ParseContext): UsageRecord {
   const pricing = resolvePricing(input.modelProviderId, input.model);
   const uncached = count(input.uncachedInputTokens);
   const cached = count(input.cachedInputTokens);
   const writes = count(input.cacheWriteTokens);
   const output = count(input.outputTokens);
   const logged = finite(input.loggedCostUsd);
-  const positiveLogged = logged !== null && logged > 0 ? logged : null;
+  const positiveLogged = logged !== null && (logged > 0 || input.agentId.startsWith("custom-")) ? logged : null;
   const loggedOnly = input.costMode === "logged-only";
   const recordedOnly = loggedOnly || (input.costMode === "logged-or-estimate" && positiveLogged !== null);
   const estimated = !recordedOnly && pricing.price
@@ -165,7 +165,7 @@ export function repriceUsageRecord(record: UsageRecord): UsageRecord {
   return usageRecord({
     ...record,
     costMode: record.agentId === "fx" ? "logged-only"
-      : ["kilocode", "opencode", "pi", "prime", "thaura"].includes(record.agentId) ? "logged-or-estimate"
+      : record.agentId.startsWith("custom-") || ["kilocode", "opencode", "pi", "prime", "thaura"].includes(record.agentId) ? "logged-or-estimate"
       : "estimate-or-logged",
   }, record);
 }

@@ -23,6 +23,9 @@ import { createAccountPoolLimitsLoader, mergeAccountPoolLimits } from "./lib/acc
 import { codexResetsCommand, parseCodexResetSnapshot, resetCreditsSchema } from "./lib/codex-resets";
 import type { UnifiedProviderLimit } from "./lib/provider-limits";
 import { HOST_COMMAND_OUTPUT_MAX_BYTES, usageHostContract } from "./lib/host-contract";
+import { createCustomSources, customSourcesMigration } from "./lib/custom-sources";
+import { customSourcesCli } from "./lib/custom-sources-cli";
+import { customAgentId, customSourceKey } from "./lib/custom-usage";
 
 const usageRecordSchema = z.object({
   day: z.string(), agentId: z.string(), agentName: z.string(),
@@ -477,10 +480,14 @@ function reconcileMachines(db: Database, machineIds: string[]) {
   if (machineIds.length === 0) return;
   const placeholders = machineIds.map(() => "?").join(",");
   db.transaction(() => {
-    const stale = db.prepare(`SELECT source_id id FROM usage_sources WHERE machine_id NOT IN (${placeholders})`).all(...machineIds) as Array<{ id: string }>;
+    // Registered custom sources retain their history even if their host is
+    // unenrolled. Availability is separate from data retention.
+    const registered = `EXISTS (SELECT 1 FROM custom_usage_sources c WHERE c.machine_id=usage_sources.machine_id AND usage_sources.provider_id='custom-' || c.id)`;
+    const stale = db.prepare(`SELECT source_id id FROM usage_sources WHERE machine_id NOT IN (${placeholders}) AND NOT ${registered}`).all(...machineIds) as Array<{ id: string }>;
     for (const source of stale) db.prepare("DELETE FROM usage_event_sources WHERE source_id=?").run(source.id);
-    db.prepare(`DELETE FROM usage_sources WHERE machine_id NOT IN (${placeholders})`).run(...machineIds);
-    db.prepare(`DELETE FROM usage_sync_state WHERE machine_id NOT IN (${placeholders})`).run(...machineIds);
+    db.prepare(`DELETE FROM usage_sources WHERE machine_id NOT IN (${placeholders}) AND NOT ${registered}`).run(...machineIds);
+    db.prepare(`DELETE FROM usage_sync_state WHERE machine_id NOT IN (${placeholders}) AND NOT EXISTS
+      (SELECT 1 FROM custom_usage_sources c WHERE c.machine_id=usage_sync_state.machine_id AND usage_sync_state.provider_id='custom-' || c.id)`).run(...machineIds);
     db.prepare(`DELETE FROM grok_limits WHERE machine_id NOT IN (${placeholders})`).run(...machineIds);
     db.prepare(`DELETE FROM opencode_go_limits WHERE machine_id NOT IN (${placeholders})`).run(...machineIds);
     db.prepare(`DELETE FROM opencode_go_limit_state WHERE machine_id NOT IN (${placeholders})`).run(...machineIds);
@@ -1045,8 +1052,23 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration]);
   activateCachedCatalog(db);
+  const customSources = createCustomSources(bb, db, {
+    writeRecords(source, records) {
+      const id = customSourceKey(source);
+      upsertSourceEvents(db, { id, rootReference: opaqueId(source.adapter), sha256: "custom-v1", generation: "custom-v1" },
+        { id: source.machineId, name: source.machineName }, customAgentId(source), records, true);
+      // A display-name edit also applies to retained events absent from the scan.
+      db.prepare(`UPDATE usage_events SET provider_name=? WHERE event_key IN
+        (SELECT event_key FROM usage_event_sources WHERE source_id=?)`).run(source.name, id);
+    },
+    setState(source, status, error, successful) {
+      const count = countForMachine(db, source.machineId, customAgentId(source));
+      upsertState(db, source.machineId, customAgentId(source), status === "no-data" && count > 0 ? "ready" : status, count, error, successful);
+    },
+  });
+  bb.cli.register(customSourcesCli(bb, customSources));
   const syncCoordinator = createSyncCoordinator({
     completedAt: readLastCompletedSyncAt(db),
     persistCompletedAt(completedAt) {
@@ -1060,9 +1082,16 @@ export default async function plugin(bb: BbPluginApi) {
       activateCachedCatalog(db);
       const machines = await bb.sdk.hosts.list({ signal: timeoutSignal(SYNC_HOSTS_TIMEOUT_MS, serviceSignal) });
       reconcileMachines(db, machines.map((machine) => machine.id));
+      for (const source of customSources.list()) {
+        if (source.enabled && !machines.some(machine => machine.id === source.machineId)) {
+          upsertState(db, source.machineId, customAgentId(source), "unavailable",
+            countForMachine(db, source.machineId, customAgentId(source)), "Machine is no longer enrolled.", false);
+        }
+      }
       const collectorSettings = await settings.get();
       for (const machine of machines) {
         if (serviceSignal?.aborted) throw serviceSignal.reason;
+        await customSources.syncMachine(machine, serviceSignal);
         if (machine.status !== "connected") {
           for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
           continue;
@@ -1112,8 +1141,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   const loadMachines = async (): Promise<Array<Machine & { status: string }>> => {
     try {
-      return (await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
+      const machines = (await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
         .map((host) => ({ id: host.id, name: host.name, status: host.status }));
+      for (const source of customSources.list()) {
+        if (!machines.some(machine => machine.id === source.machineId)) {
+          machines.push({ id: source.machineId, name: source.machineName, status: "disconnected" });
+        }
+      }
+      return machines;
     } catch (error) {
       bb.log.warn(`Machine list unavailable: ${errorMessage(error)}`);
       return db.prepare(`SELECT machine_id id, MAX(machine_name) name, 'unavailable' status

@@ -1,8 +1,8 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { runShellCommand } from "./host-shell";
+import { runShellCommand, runCustomAdapter } from "./host-shell";
 
 const tempDirs: string[] = [];
 function tempDir() {
@@ -22,6 +22,37 @@ function isRunning(pid: number) {
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("custom adapter execution", () => {
+  function adapter(code: string) {
+    const path = join(tempDir(), "adapter with ' quotes.mjs");
+    writeFileSync(path, code);
+    return path;
+  }
+  it("passes paths and arguments without a shell and keeps stderr out of JSONL", async () => {
+    const path = adapter("console.error('private diagnostic'); console.log(JSON.stringify({args: process.argv.slice(2)}));");
+    const result = await runCustomAdapter(path, "2026-01-01", new AbortController().signal);
+    expect(JSON.parse(result.output)).toEqual({ args: ["--since", "2026-01-01"] });
+    expect(result.output).not.toContain("private");
+  });
+  it("rejects nonzero exit without relaying private output", async () => {
+    const path = adapter("console.log('partial private usage'); console.error('secret'); process.exit(2);");
+    await expect(runCustomAdapter(path, "2026-01-01", new AbortController().signal)).rejects.toThrow("Adapter exited with code 2.");
+  });
+  it("bounds stdout and stderr rather than importing truncated output", async () => {
+    for (const stream of ["stdout", "stderr"]) {
+      const path = adapter(`process.${stream}.write('x'.repeat(5 * 1024 * 1024));`);
+      await expect(runCustomAdapter(path, "2026-01-01", new AbortController().signal)).rejects.toThrow(/exceeds 4 MiB/);
+    }
+  });
+  it("cancels a hanging adapter", async () => {
+    const path = adapter("setInterval(() => {}, 1000);");
+    await expect(runCustomAdapter(path, "2026-01-01", AbortSignal.timeout(100))).rejects.toThrow();
+  });
+  it.skipIf(process.platform === "win32")("rejects a Windows path on a POSIX execution host", async () => {
+    await expect(runCustomAdapter("C:/adapters/x.mjs", "2026-01-01", new AbortController().signal)).rejects.toThrow(/absolute on the selected machine/);
+  });
 });
 
 describe.skipIf(process.platform === "win32")("host shell runner", () => {

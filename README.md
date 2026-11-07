@@ -22,6 +22,36 @@ Track coding-agent token usage and estimated API cost across every machine enrol
 
 ## Supported data sources
 
+### Custom coding agents
+
+Ask your assistant: **“Use the usage-custom-source skill to track MyAgent on
+my laptop.”** The bundled skill guides it through finding native usage data,
+writing a small persistent Node adapter, validating accounting, and registering
+the source. No plugin rebuild is needed for each new agent. After setup it
+appears in the existing dashboard and syncs automatically every 15 minutes.
+
+Adapters run on the explicitly selected enrolled machine. Their standard JSONL
+output contains usage metadata only. See the [setup skill](skills/usage-custom-source/SKILL.md)
+and [adapter contract](skills/usage-custom-source/references/adapter-contract.md).
+
+```sh
+bb machine list --json
+bb usage source test myagent --name "MyAgent" --machine HOST_ID --adapter /absolute/path/adapter.mjs --json
+bb usage source add myagent --name "MyAgent" --machine HOST_ID --adapter /absolute/path/adapter.mjs --json
+bb usage source sync myagent --machine HOST_ID --json
+bb usage source list --json
+bb usage source disable myagent --machine HOST_ID --json
+```
+
+`test` imports nothing. `add` validates and imports immediately; repeat it with
+the same ID and machine to update/re-enable. Repeated syncs replace matching
+records, including corrections, without double counting. Failed updates keep
+the previous configuration; failed/empty scans and disablement preserve
+retained history. Token/cost history requires actual native usage data;
+subscription limits and reset cards are separate provider integrations.
+
+### Built-in sources
+
 - Codex: `rollout-*.jsonl` files recursively under both `sessions/` and `archived_sessions/` in `~/.codex` and each `~/.codex-profiles/<name>` home; each profile reports as its own agent, `Codex (<name>)`. Additional homes can be configured in plugin settings. A call logged twice in a row is counted once. Forks saved in Codex's older copied-history format replay their ancestors' history; that copy is skipped and counted in the original session's rollout, so it is missing if that rollout was deleted.
 - Claude Code: `~/.claude/projects/**/*.jsonl`
 - DeepSeek Harness: `~/.dsh/sessions/*/*/session.v3.jsonl.zstd` (Zstandard-compressed JSONL; requires Node.js 22.15+ on the machine)

@@ -1,0 +1,218 @@
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import plugin from "../server";
+import { customSourcesCli } from "./custom-sources-cli";
+import { parseCustomUsage } from "./custom-usage";
+import { resetPricingCatalog, setPricingCatalog } from "./pricing";
+
+const source = { id: "example", name: "Example", machineId: "host-1", machineName: "Laptop", adapter: "/adapters/example.mjs" };
+const event = (overrides = {}) => ({
+  version: 1, id: "session:request", timestamp: new Date().toISOString(),
+  modelProviderId: "unknown-vendor", model: "unknown-model", project: "app",
+  uncachedInputTokens: 60, cachedInputTokens: 40, cacheWriteTokens: 0, outputTokens: 20,
+  ...overrides,
+});
+const closes: Array<() => void> = [];
+afterEach(() => { for (const close of closes.splice(0)) close(); resetPricingCatalog(); });
+
+async function setup() {
+  const db = new Database(":memory:");
+  closes.push(() => db.close());
+  let cli: ReturnType<typeof customSourcesCli>;
+  let handlers: { dashboard(): Promise<any>; sync(): unknown };
+  let service: { start(signal: AbortSignal): Promise<void> };
+  let migrations = 0;
+  let output = JSON.stringify(event());
+  const collect = vi.fn(async (_method: string, _args: unknown, _options: unknown): Promise<any> => ({ output }));
+  const machines = [
+    { id: "host-1", name: "Laptop", status: "connected" },
+    { id: "host-2", name: "Desktop", status: "connected" },
+  ];
+  const bb = {
+    settings: { define: () => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) }) },
+    storage: { database: () => db, migrate: (_db: unknown, statements: string[]) => {
+      for (const sql of statements.slice(migrations)) db.exec(sql);
+      migrations = statements.length;
+    } },
+    cli: { register: (registered: typeof cli) => { cli = registered; } },
+    rpc: { register: (_contract: unknown, registered: typeof handlers) => { handlers = registered; } },
+    sdk: { hosts: { list: async () => machines, directory: async () => ({ directory: "/home/user" }) } },
+    hosts: { experimental_client: () => ({ call: collect }) },
+    realtime: { publish: vi.fn() },
+    background: { service: (_name: string, registered: typeof service) => { service = registered; } },
+    log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  } as unknown as BbPluginApi;
+  await plugin(bb);
+  async function run(command: string, options: string[] = [], id = "example", machine = "host-1") {
+    const result = await cli!.run(["source", command, ...(command === "list" ? [] : [id, "--machine", machine]), ...options, "--json"], {});
+    return { ...result, data: JSON.parse(result.stdout || "null") };
+  }
+  const add = (options: string[] = [], machine = "host-1", id = "example") => run("add", ["--name", "Example", "--adapter", source.adapter, ...options], id, machine);
+  const rows = () => db.prepare("SELECT * FROM usage_events ORDER BY event_key").all() as any[];
+  return { db, bb, collect, machines, run, add, rows,
+    setOutput: (text: string) => { output = text; },
+    dashboard: () => handlers!.dashboard(), trigger: () => handlers!.sync(),
+    restart: () => plugin(bb),
+  };
+}
+
+describe("custom adapter protocol", () => {
+  it("uses the explicit event timezone and keeps unknown prices unknown", () => {
+    const [row] = parseCustomUsage(JSON.stringify(event({ timestamp: "2026-01-02T00:30:00+14:00" })), source);
+    expect(row.day).toBe("2026-01-02");
+    expect(row.processedTokens).toBe(120);
+    expect(row.pricingStatus).toBe("unknown");
+    expect(parseCustomUsage(JSON.stringify(event({ project: "/home/user/private/project" })), source)[0].project).toBe("project");
+  });
+  it.each([
+    { version: 2 }, { outputTokens: -1 }, { outputTokens: 0.5 }, { outputTokens: Number.MAX_SAFE_INTEGER },
+    { timestamp: "2026-02-30T12:00:00Z" }, { timestamp: "2026-01-01" },
+    { timestamp: "2099-01-01T00:00:00Z" }, { costUsd: -1 }, { prompt: "secret transcript" },
+  ])("rejects invalid records without echoing content: %j", patch => {
+    expect(() => parseCustomUsage(JSON.stringify(event(patch)), source)).toThrow(/Adapter line/);
+    try { parseCustomUsage(JSON.stringify(event(patch)), source); } catch (error) {
+      expect(String(error)).not.toContain("secret transcript");
+    }
+  });
+  it("rejects duplicate identities and truncated batches", () => {
+    const row = JSON.stringify(event());
+    expect(() => parseCustomUsage(`${row}\n${row}`, source)).toThrow(/duplicate event ID/);
+    expect(() => parseCustomUsage(`${row}\n{"private":"transcript`, source)).toThrow("Adapter line 2: invalid JSON.");
+    expect(() => parseCustomUsage(" ".repeat(4 * 1024 * 1024 + 1), source)).toThrow(/exceeds/);
+  });
+});
+
+describe("custom source CLI and real storage", () => {
+  it("tests without writes, adds immediately, and syncs twice without duplicate dashboard totals", async () => {
+    const h = await setup();
+    const preview = await h.run("test", ["--name", "Example", "--adapter", source.adapter]);
+    expect(preview.exitCode).toBe(0);
+    expect(preview.data).toMatchObject({ recordCount: 1, processedTokens: 120 });
+    expect(h.rows()).toEqual([]);
+    expect((await h.run("list")).data).toEqual([]);
+    expect((await h.add()).exitCode).toBe(0);
+    await h.run("sync");
+    await h.run("sync");
+    expect(h.rows()).toHaveLength(1);
+    const dashboard = await h.dashboard();
+    expect(dashboard.agents).toContainEqual({ id: "custom-example", name: "Example" });
+    expect(dashboard.records).toContainEqual(expect.objectContaining({ agentId: "custom-example", processedTokens: 120 }));
+    expect(h.collect).toHaveBeenCalledWith("custom", expect.objectContaining({ adapter: source.adapter, since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) }), expect.objectContaining({ hostId: "host-1" }));
+  });
+  it("keeps recorded zero authoritative after repricing and allows downward corrections/removal of cost", async () => {
+    const h = await setup();
+    setPricingCatalog({ openai: { name: "OpenAI", models: { test: { id: "test", cost: { input: 10, output: 20, cache_read: 5, cache_write: 10 } } } } }, "test");
+    h.setOutput(JSON.stringify(event({ modelProviderId: "openai", model: "test", costUsd: 0.02 })));
+    await h.add();
+    h.setOutput(JSON.stringify(event({ modelProviderId: "openai", model: "test", uncachedInputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0 })));
+    expect((await h.run("sync")).exitCode).toBe(0);
+    expect(h.rows()[0]).toMatchObject({ processed_tokens: 0, cost_usd: 0, logged_cost_usd: 0, pricing_status: "logged" });
+    h.setOutput(JSON.stringify(event({ outputTokens: 1, cachedInputTokens: 0, uncachedInputTokens: 1 })));
+    await h.run("sync");
+    expect(h.rows()[0]).toMatchObject({ processed_tokens: 2, logged_cost_usd: null, pricing_status: "unknown" });
+  });
+  it("preserves identities and old history through path edits, empty scans, disable and restart", async () => {
+    const h = await setup();
+    await h.add();
+    const key = h.rows()[0].event_key;
+    h.setOutput("");
+    expect((await h.run("add", ["--name", "Renamed", "--adapter", "/new/path.mjs"])).exitCode).toBe(0);
+    expect(h.rows()[0]).toMatchObject({ event_key: key, provider_name: "Renamed", processed_tokens: 120 });
+    await h.run("disable");
+    h.collect.mockClear();
+    expect((await h.run("sync")).data).toMatchObject({ skipped: true });
+    expect(h.collect).not.toHaveBeenCalled();
+    await h.restart();
+    expect((await h.run("list")).data[0]).toMatchObject({ enabled: false, status: "paused", recordCount: 1 });
+    expect(h.rows()).toHaveLength(1);
+    expect((await h.add()).exitCode).toBe(0);
+    expect((await h.run("list")).data[0].enabled).toBe(true);
+  });
+  it("retains the previous configuration and events on invalid updates and scan failures", async () => {
+    const h = await setup();
+    await h.add();
+    const before = h.rows();
+    h.setOutput(JSON.stringify(event({ outputTokens: 999 })) + "\ninvalid secret log");
+    expect((await h.run("add", ["--name", "Broken", "--adapter", "/broken.mjs"])).exitCode).not.toBe(0);
+    expect((await h.run("list")).data[0]).toMatchObject({ name: "Example", adapter: source.adapter, status: "ready" });
+    expect((await h.run("sync")).exitCode).not.toBe(0);
+    expect(h.rows()).toEqual(before);
+    expect((await h.run("list")).data[0]).toMatchObject({ status: "unavailable", lastSuccessAt: expect.any(String) });
+  });
+  it("rolls back registration if storage fails after a valid candidate scan", async () => {
+    const h = await setup();
+    await h.add();
+    h.db.exec("CREATE TRIGGER reject_import BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'storage failed'); END");
+    const before = h.rows();
+    expect((await h.run("add", ["--name", "Changed", "--adapter", "/new.mjs"])).exitCode).not.toBe(0);
+    expect((await h.run("list")).data[0]).toMatchObject({ name: "Example", adapter: source.adapter });
+    expect(h.rows()).toEqual(before);
+  });
+  it("isolates host identities and never falls back from an unknown/offline host", async () => {
+    const h = await setup();
+    await h.add();
+    await h.add([], "host-2");
+    expect(h.rows()).toHaveLength(2);
+    expect(new Set(h.rows().map(row => row.event_key)).size).toBe(2);
+    h.collect.mockClear();
+    expect((await h.add([], "unknown")).exitCode).not.toBe(0);
+    h.machines[1].status = "disconnected";
+    expect((await h.add([], "host-2")).exitCode).not.toBe(0);
+    expect(h.collect).not.toHaveBeenCalled();
+  });
+  it("rejects accidental duplicate adapter registrations on the same host", async () => {
+    const h = await setup();
+    await h.add();
+    expect((await h.add([], "host-1", "duplicate")).exitCode).not.toBe(0);
+    expect((await h.run("list")).data).toHaveLength(1);
+  });
+  it("serializes a running scan with disable, then prevents further imports", async () => {
+    const h = await setup();
+    await h.add();
+    let release!: (value: { output: string }) => void;
+    h.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const scan = h.run("sync");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const disabled = h.run("disable");
+    release({ output: JSON.stringify(event({ outputTokens: 10 })) });
+    await Promise.all([scan, disabled]);
+    expect((await h.run("list")).data[0]).toMatchObject({ enabled: false, status: "paused" });
+    const count = h.collect.mock.calls.length;
+    await h.run("sync");
+    expect(h.collect).toHaveBeenCalledTimes(count);
+  });
+  it("enforces capacity when two different sources finish registration concurrently", async () => {
+    const h = await setup();
+    const insert = h.db.prepare("INSERT INTO custom_usage_sources VALUES (?, 'host-1', 'Laptop', 'Existing', ?, 1)");
+    for (let i = 0; i < 99; i++) insert.run(`existing-${i}`, `/existing-${i}.mjs`);
+    const releases: Array<(value: { output: string }) => void> = [];
+    h.collect.mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));
+    const first = h.run("add", ["--name", "One", "--adapter", "/one.mjs"], "one");
+    const second = h.run("add", ["--name", "Two", "--adapter", "/two.mjs"], "two");
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases.forEach(resolve => resolve({ output: JSON.stringify(event()) }));
+    const results = await Promise.all([first, second]);
+    expect(results.map(result => result.exitCode).sort()).toEqual([0, 1]);
+    expect((await h.run("list")).data).toHaveLength(100);
+  });
+  it("includes registered sources in the dashboard's regular/manual sync path", async () => {
+    const h = await setup();
+    await h.add();
+    h.setOutput(JSON.stringify(event({ outputTokens: 123 })));
+    h.trigger();
+    await vi.waitFor(() => expect(h.rows()[0]?.output_tokens).toBe(123));
+    await vi.waitFor(async () => expect((await h.dashboard()).sync.running).toBe(false));
+  });
+  it("keeps disabled custom history and machine names after a host is unenrolled", async () => {
+    const h = await setup();
+    await h.add();
+    await h.run("disable");
+    h.machines.splice(0, 1);
+    h.trigger();
+    await vi.waitFor(async () => expect((await h.dashboard()).sync.running).toBe(false));
+    expect(h.rows()).toHaveLength(1);
+    expect((await h.run("list")).data[0]).toMatchObject({ status: "paused", recordCount: 1 });
+    expect((await h.dashboard()).records[0]).toMatchObject({ machineName: "Laptop", processedTokens: 120 });
+  });
+});

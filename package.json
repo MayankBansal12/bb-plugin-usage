@@ -23,7 +23,10 @@
     },
     "server": "./server.ts",
     "host": "./host.ts",
-    "app": "./app.tsx"
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "^0.6.132",
@@ -48,7 +51,8 @@
     "hono": "^4.13.16",
     "typescript": "^5.7.0",
     "vaul": "^1.1.2",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "@types/react-dom": "^19.3.0"
   },
   "overrides": {
     "source-map-js": "^1.2.2",
