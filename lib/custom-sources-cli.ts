@@ -10,16 +10,17 @@ export function customSourcesCli(bb: BbPluginApi, sources: ReturnType<typeof cre
   const candidate = {
     ...selection,
     name: { type: "string", required: true, description: "Name shown in the Usage dashboard." },
+    "logo-url": { type: "string", description: "Official HTTPS logo or favicon image URL. Omit to preserve; pass an empty string to clear. Otherwise the dashboard matches known names or shows an initial." },
     adapter: { type: "string", required: true, description: "Absolute .mjs path on the selected machine. Runs as that machine's user." },
   } as const;
   const positionals = [{ name: "id", required: true, description: "Stable lowercase source slug; reuse it to update or re-enable this source." }] as const;
   const output = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value, null, 2) });
-  async function input(id: string, options: { machine: string; name: string; adapter: string }, signal?: AbortSignal): Promise<CustomSourceInput> {
+  async function input(id: string, options: { machine: string; name: string; adapter: string; "logo-url"?: string }, signal?: AbortSignal): Promise<CustomSourceInput> {
     customId.parse(id);
     const hosts = await bb.sdk.hosts.list({ signal });
     const machine = hosts.find(host => host.id === options.machine);
     if (!machine) throw new Error("Machine is not enrolled. Use an ID from bb machine list.");
-    return { id, machineId: machine.id, machineName: machine.name, name: options.name, adapter: options.adapter };
+    return { id, machineId: machine.id, machineName: machine.name, name: options.name, adapter: options.adapter, logoUrl: options["logo-url"] };
   }
   const cli = defineCli({
     name: "usage", summary: "Set up and manage custom coding-agent usage tracking. See the usage-custom-source skill.",

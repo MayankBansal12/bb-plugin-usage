@@ -84,6 +84,45 @@ describe("custom adapter protocol", () => {
 });
 
 describe("custom source CLI and real storage", () => {
+  it("persists branding, returns it in the dashboard, and preserves it on ordinary updates", async () => {
+    const h = await setup();
+    const logo = "https://agent.example/logo.svg";
+    expect((await h.add(["--logo-url", logo])).exitCode).toBe(0);
+    expect((await h.run("list")).data[0].logoUrl).toBe(logo);
+    expect((await h.dashboard()).agents).toContainEqual({ id: "custom-example", name: "Example", logoUrl: logo });
+    await h.restart();
+    await h.add();
+    expect((await h.run("list")).data[0].logoUrl).toBe(logo);
+    h.setOutput("not JSON");
+    expect((await h.add(["--logo-url", "https://agent.example/new.svg"])).exitCode).toBe(1);
+    expect((await h.run("list")).data[0].logoUrl).toBe(logo);
+    h.setOutput(JSON.stringify(event()));
+    await h.add(["--logo-url", ""]);
+    expect((await h.run("list")).data[0].logoUrl).toBe("");
+    expect((await h.dashboard()).agents).toContainEqual({ id: "custom-example", name: "Example" });
+    expect(h.rows()).toHaveLength(1);
+  });
+  it.each(["http://agent.example/logo.png", "file:///logo.svg", "javascript:alert(1)", "data:image/svg+xml,test", "https://user:secret@agent.example/logo.png"])("rejects invalid logo URL before execution: %s", async logo => {
+    const h = await setup();
+    expect((await h.add(["--logo-url", logo])).exitCode).toBe(1);
+    expect(h.collect).not.toHaveBeenCalled();
+    expect((await h.run("list")).data).toEqual([]);
+  });
+  it("resolves shared branding by immutable machine ID and clears only the selected registration", async () => {
+    const h = await setup();
+    const first = "https://agent.example/one.svg", second = "https://agent.example/two.svg";
+    await h.add(["--logo-url", second], "host-2");
+    await h.add(["--logo-url", first], "host-1");
+    const logo = async () => (await h.dashboard()).agents.find((agent: { id: string }) => agent.id === "custom-example").logoUrl;
+    expect(await logo()).toBe(first);
+    h.machines[0].name = "Z Laptop";
+    await h.add();
+    expect(await logo()).toBe(first);
+    await h.add(["--logo-url", ""]);
+    expect(await logo()).toBe(second);
+    await h.add(["--logo-url", ""], "host-2");
+    expect(await logo()).toBeUndefined();
+  });
   it("tests without writes, adds immediately, and syncs twice without duplicate dashboard totals", async () => {
     const h = await setup();
     const preview = await h.run("test", ["--name", "Example", "--adapter", source.adapter]);
@@ -184,7 +223,7 @@ describe("custom source CLI and real storage", () => {
   });
   it("enforces capacity when two different sources finish registration concurrently", async () => {
     const h = await setup();
-    const insert = h.db.prepare("INSERT INTO custom_usage_sources VALUES (?, 'host-1', 'Laptop', 'Existing', ?, 1)");
+    const insert = h.db.prepare("INSERT INTO custom_usage_sources (id,machine_id,machine_name,name,adapter,enabled) VALUES (?, 'host-1', 'Laptop', 'Existing', ?, 1)");
     for (let i = 0; i < 99; i++) insert.run(`existing-${i}`, `/existing-${i}.mjs`);
     const releases: Array<(value: { output: string }) => void> = [];
     h.collect.mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));

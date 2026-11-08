@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isAgentLogoUrl } from "./agent-logo";
 
 export const CUSTOM_OUTPUT_MAX_BYTES = 4 * 1024 * 1024;
 export const CUSTOM_TIMEOUT_MS = 60_000;
@@ -7,6 +8,7 @@ const label = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\x00-
 export const customSourceInput = z.object({
   id: customId,
   name: label(80),
+  logoUrl: z.string().refine(value => value === "" || isAgentLogoUrl(value), "Use an HTTPS image URL without credentials, or an empty string to clear it.").optional(),
   machineId: label(200),
   machineName: label(200),
   adapter: label(4096).refine(path => /^(\/|[A-Za-z]:[\\/])/.test(path) && /\.mjs$/.test(path),

@@ -24,6 +24,31 @@ No plugin source edit, rebuild, cron job, or ongoing AI call is needed.
 - If no usage data is available, explain what is missing. Do not claim tracking
   works, emit invented records, or present an empty import as verified accounting.
 
+## Find its logo
+
+Use the coding agent's actual product name for `--name`. The dashboard matches
+known names/slugs to its bundled brand marks (for example Cursor or Claude Code).
+For another product, inspect its official website or official repository for
+a logo asset or a declared favicon (`link rel="icon"` / `apple-touch-icon`).
+Resolve relative URLs against that page and verify the result is a public HTTPS
+image for the correct product. Pass it as `--logo-url` during registration.
+Prefer a square mark that remains readable at small sizes and in both themes.
+
+Do not guess the website from the name, use the underlying model provider's
+logo, scrape unrelated search results, or use a favicon aggregation service.
+Do not block usage setup if no reliable logo is found: the agent's initial is
+the fallback. Broken images also fall back to a bundled mark or initial.
+Logos load directly in the browser with no referrer; they are not downloaded
+during recurring usage scans. Verify the displayed logo in the dashboard when
+possible; CLI usage validation does not check that a remote image loads.
+
+`--logo-url` is optional. Omitting it on an update preserves the saved URL;
+`--logo-url ''` clears that registration's URL. For the same source slug on
+several machines, use the same product name and logo: the dashboard groups them
+as one agent and uses the first saved URL ordered by immutable machine ID.
+Clearing one registration can reveal another machine's saved URL; automatic
+matching/initials apply when no registration has an override.
+
 ## Write an adapter
 
 Read [the adapter contract](references/adapter-contract.md) and use
@@ -51,6 +76,9 @@ bb usage source add myagent --name "MyAgent" --machine HOST_ID --adapter /absolu
 bb usage source sync myagent --machine HOST_ID --json
 bb usage source list --json
 ```
+
+Append `--logo-url 'https://official.example/path/to/logo.svg'` to `add` after
+discovering and verifying the actual asset URL (the example URL is a placeholder).
 
 `test` executes the adapter and validates every record but imports nothing.
 Compare its preview/counters with native samples, including a cached request.

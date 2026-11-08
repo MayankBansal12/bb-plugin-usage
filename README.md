@@ -29,6 +29,12 @@ my laptop.”** The bundled skill guides it through finding native usage data,
 writing a small persistent Node adapter, validating accounting, and registering
 the source. No plugin rebuild is needed for each new agent. After setup it
 appears in the existing dashboard and syncs automatically every 15 minutes.
+Known agent names use bundled logos. For other agents, the assistant can discover
+an official logo/favicon and register its HTTPS image URL with `--logo-url`.
+Unknown agents and failed images fall back to the agent's initial. Omit the
+option on updates to preserve it, or pass `--logo-url ''` to clear that
+registration. Matching source slugs share a dashboard logo: the first saved URL
+ordered by machine ID wins, so another machine's URL may remain after clearing.
 
 Adapters run on the explicitly selected enrolled machine. Their standard JSONL
 output contains usage metadata only. See the [setup skill](skills/usage-custom-source/SKILL.md)

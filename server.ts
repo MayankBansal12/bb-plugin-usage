@@ -23,7 +23,7 @@ import { createAccountPoolLimitsLoader, mergeAccountPoolLimits } from "./lib/acc
 import { codexResetsCommand, parseCodexResetSnapshot, resetCreditsSchema } from "./lib/codex-resets";
 import type { UnifiedProviderLimit } from "./lib/provider-limits";
 import { HOST_COMMAND_OUTPUT_MAX_BYTES, usageHostContract } from "./lib/host-contract";
-import { createCustomSources, customSourcesMigration } from "./lib/custom-sources";
+import { createCustomSources, customSourcesMigration, customSourceLogoMigration } from "./lib/custom-sources";
 import { customSourcesCli } from "./lib/custom-sources-cli";
 import { customAgentId, customSourceKey } from "./lib/custom-usage";
 
@@ -35,7 +35,7 @@ const usageRecordSchema = z.object({
   cacheSavingsUsd: z.number(), processedTokens: z.number().int(), cachedInputTokens: z.number().int(),
   cacheWriteTokens: z.number().int(), uncachedInputTokens: z.number().int(), outputTokens: z.number().int(),
 });
-const filterOptionSchema = z.object({ id: z.string(), name: z.string(), status: z.string().optional() });
+const filterOptionSchema = z.object({ id: z.string(), name: z.string(), status: z.string().optional(), logoUrl: z.string().optional() });
 const sourceStateSchema = z.object({
   machineId: z.string(), agentId: z.string(), status: z.string(), lastAttemptAt: z.string().nullable(),
   lastSuccessAt: z.string().nullable(), recordCount: z.number().int(), error: z.string().nullable(),
@@ -1052,7 +1052,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
     writeRecords(source, records) {
@@ -1205,9 +1205,17 @@ export default async function plugin(bb: BbPluginApi) {
       // Agents not in the static list (e.g. per-account Codex profiles) still
       // need a filter entry or the dashboard would hide their records.
       const knownAgentIds = new Set<string>(AGENTS.map((agent) => agent.id));
+      const customLogos = new Map<string, string>();
+      // The dashboard groups matching slugs across machines as one agent.
+      // Prefer the first configured URL by immutable machine ID, so renaming
+      // a machine cannot change the shared brand. Clearing is per registration.
+      for (const source of customSources.list().sort((a, b) => a.machineId < b.machineId ? -1 : a.machineId > b.machineId ? 1 : 0)) {
+        if (source.logoUrl && !customLogos.has(customAgentId(source))) customLogos.set(customAgentId(source), source.logoUrl);
+      }
       const extraAgents = (db.prepare(`SELECT provider_id id, MAX(provider_name) name
         FROM usage_events GROUP BY provider_id ORDER BY name`).all() as Array<{ id: string; name: string }>)
-        .filter((agent) => !knownAgentIds.has(agent.id));
+        .filter((agent) => !knownAgentIds.has(agent.id))
+        .map(agent => customLogos.has(agent.id) ? { ...agent, logoUrl: customLogos.get(agent.id)! } : agent);
       return {
         mode: "live" as const,
         generatedAt: new Date().toISOString(),

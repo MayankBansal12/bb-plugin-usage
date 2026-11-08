@@ -11,7 +11,8 @@ export const customSourcesMigration = `CREATE TABLE custom_usage_sources (
   name TEXT NOT NULL, adapter TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (machine_id, id), UNIQUE (machine_id, adapter)
 );`;
-const columns = "id, machine_id machineId, machine_name machineName, name, adapter, enabled";
+export const customSourceLogoMigration = "ALTER TABLE custom_usage_sources ADD COLUMN logo_url TEXT;";
+const columns = "id, machine_id machineId, machine_name machineName, name, adapter, enabled, COALESCE(logo_url,'') logoUrl";
 
 export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
   writeRecords(source: CustomSourceInput, records: UsageRecord[]): void;
@@ -72,10 +73,12 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
       db.transaction(() => {
         // Another source may have been added while this adapter was running.
         checkCapacity();
-        db.prepare(`INSERT INTO custom_usage_sources (id,machine_id,machine_name,name,adapter,enabled)
-          VALUES (?,?,?,?,?,1) ON CONFLICT(machine_id,id) DO UPDATE SET
-          machine_name=excluded.machine_name,name=excluded.name,adapter=excluded.adapter,enabled=1`)
-          .run(source.id, source.machineId, source.machineName, source.name, source.adapter);
+        const prior = list().find(row => row.id === source.id && row.machineId === source.machineId);
+        const logoUrl = source.logoUrl === undefined ? prior?.logoUrl ?? null : source.logoUrl || null;
+        db.prepare(`INSERT INTO custom_usage_sources (id,machine_id,machine_name,name,adapter,enabled,logo_url)
+          VALUES (?,?,?,?,?,1,?) ON CONFLICT(machine_id,id) DO UPDATE SET
+          machine_name=excluded.machine_name,name=excluded.name,adapter=excluded.adapter,enabled=1,logo_url=excluded.logo_url`)
+          .run(source.id, source.machineId, source.machineName, source.name, source.adapter, logoUrl);
         hooks.writeRecords(source, records);
         hooks.setState(source, records.length ? "ready" : "no-data", null, true);
       })();
