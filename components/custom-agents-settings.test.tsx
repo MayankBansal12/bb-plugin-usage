@@ -57,6 +57,32 @@ afterEach(async () => {
 });
 
 describe("custom agents settings section", () => {
+  it("blocks stale setup after a load error and lets the user retry", async () => {
+    await mount();
+    await fill("Goose", "Goose");
+    expect(submit().disabled).toBe(false);
+    sdk.rpc.call.mockRejectedValue(new Error("Host list unavailable"));
+    await act(async () => { sdk.refresh(); });
+    expect(submit().disabled).toBe(true);
+    await send();
+    expect(sdk.navigate.toCompose).not.toHaveBeenCalled();
+    sdk.rpc.call.mockResolvedValue({ machines, sources: [] });
+    const retry = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Retry")!;
+    await act(async () => { retry.click(); });
+    expect(submit().disabled).toBe(false);
+    expect(container.textContent).not.toContain("Host list unavailable");
+  });
+  it("shows unreachable machines without offering an adapter repair", async () => {
+    sdk.rpc.call.mockResolvedValue({ machines: [{ ...machines[0], status: "disconnected" }], sources: [
+      { id: "goose", name: "Goose", machineId: "laptop", machineName: "Laptop", enabled: true, status: "unavailable", error: "Scan failed" },
+      { id: "goose", name: "Goose", machineId: "removed", machineName: "Old server", enabled: true, status: "unavailable", error: "Machine is no longer enrolled." },
+    ] });
+    await mount();
+    expect(container.textContent).toContain("Laptop · Machine offline");
+    expect(container.textContent).toContain("Old server · Machine removed");
+    expect(container.textContent).not.toContain("Fix with bb");
+  });
+
   it("asks only for a name, a usage data path and machines", () => {
     const html = renderToStaticMarkup(<CustomAgentsSettings />);
     expect(html).toContain(">Name<");

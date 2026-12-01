@@ -1,3 +1,4 @@
+import { customAgentLogos } from "./lib/agent-logo";
 import { grokLimitsCommand, grokLimitSnapshotSchema } from "./lib/grok-limits";
 import { createHash } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -1099,7 +1100,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const collectorSettings = await settings.get();
-      // Collect each machine's built-in sources before its custom adapters.
+      // Finish built-in collection on every machine before running user adapters.
       const syncBuiltins = async (machine: (typeof machines)[number]) => {
         if (machine.status !== "connected") {
           for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
@@ -1137,6 +1138,9 @@ export default async function plugin(bb: BbPluginApi) {
       for (const machine of machines) {
         if (serviceSignal?.aborted) throw serviceSignal.reason;
         await syncBuiltins(machine);
+      }
+      for (const machine of machines) {
+        serviceSignal?.throwIfAborted();
         await customSources.syncMachine(machine, serviceSignal);
       }
       return new Date().toISOString();
@@ -1219,13 +1223,7 @@ export default async function plugin(bb: BbPluginApi) {
       // Agents not in the static list (e.g. per-account Codex profiles) still
       // need a filter entry or the dashboard would hide their records.
       const knownAgentIds = new Set<string>(AGENTS.map((agent) => agent.id));
-      const customLogos = new Map<string, string>();
-      // The dashboard groups matching slugs across machines as one agent.
-      // Prefer the first configured URL by immutable machine ID, so renaming
-      // a machine cannot change the shared brand. Clearing is per registration.
-      for (const source of customSources.list().sort((a, b) => a.machineId < b.machineId ? -1 : a.machineId > b.machineId ? 1 : 0)) {
-        if (source.logoUrl && !customLogos.has(customAgentId(source))) customLogos.set(customAgentId(source), source.logoUrl);
-      }
+      const customLogos = customAgentLogos(customSources.list());
       const extraAgents = (db.prepare(`SELECT provider_id id, MAX(provider_name) name
         FROM usage_events GROUP BY provider_id ORDER BY name`).all() as Array<{ id: string; name: string }>)
         .filter((agent) => !knownAgentIds.has(agent.id))
@@ -1250,7 +1248,9 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     async customSources() {
-      const machines = await loadMachines();
+      // Setup needs live connectivity; historical fallback would hide discovery failures.
+      const machines = (await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
+        .map(({ id, name, status }) => ({ id, name, status }));
       return {
         machines,
         sources: customSources.status(),

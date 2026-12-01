@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { UsageRecord } from "../collectors";
 import { CUSTOM_TIMEOUT_MS, customSourceInput, type CustomSourceInput } from "./custom-usage-contract";
-import { customAgentId, customSourceKey, customPreview, customUsageRecords } from "./custom-usage";
+import { customSourceKey, customPreview, customUsageRecords } from "./custom-usage";
 import { usageHostContract } from "./host-contract";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -14,7 +14,7 @@ export const customSourcesMigration = `CREATE TABLE custom_usage_sources (
   PRIMARY KEY (machine_id, id), UNIQUE (machine_id, adapter)
 );`;
 export const customSourceLogoMigration = "ALTER TABLE custom_usage_sources ADD COLUMN logo_url TEXT;";
-const columns = "id, machine_id machineId, machine_name machineName, name, adapter, enabled, COALESCE(logo_url,'') logoUrl";
+const columns = "c.id, c.machine_id machineId, c.machine_name machineName, c.name, c.adapter, c.enabled, COALESCE(c.logo_url,'') logoUrl";
 
 export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
   since(): string;
@@ -31,9 +31,9 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
     void task.finally(() => { if (pending.get(key) === task) pending.delete(key); }).catch(() => undefined);
     return task;
   }
-  const list = () => db.prepare(`SELECT ${columns} FROM custom_usage_sources ORDER BY machine_name, name`).all() as CustomSource[];
+  const list = () => db.prepare(`SELECT ${columns} FROM custom_usage_sources c ORDER BY c.machine_name, c.name`).all() as CustomSource[];
   function get(id: string, machineId: string) {
-    const source = db.prepare(`SELECT ${columns} FROM custom_usage_sources WHERE id=? AND machine_id=?`).get(id, machineId) as CustomSource | undefined;
+    const source = db.prepare(`SELECT ${columns} FROM custom_usage_sources c WHERE c.id=? AND c.machine_id=?`).get(id, machineId) as CustomSource | undefined;
     if (!source) throw new Error("Custom source not found. Run bb usage source list.");
     return source;
   }
@@ -92,7 +92,7 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
         hooks.setState(source, "ready", null, true);
       })();
       publish();
-      return { source: get(source.id, source.machineId), ...customPreview(records) };
+      return { source: get(source.id, source.machineId), ...customPreview(records.filter(row => row.day >= hooks.since())) };
     });
   }
 
@@ -111,7 +111,7 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
           hooks.setState(source, "ready", null, true);
         })();
         publish();
-        return customPreview(records);
+        return customPreview(records.filter(row => row.day >= hooks.since()));
       } catch (error) {
         signal?.throwIfAborted();
         const message = error instanceof Error ? error.message.slice(0, 300) : "Custom usage collection failed.";
@@ -136,11 +136,13 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
   }
 
   function status() {
-    return list().map(source => ({
-      ...source, enabled: Boolean(source.enabled),
-      ...(db.prepare(`SELECT status,last_attempt_at lastAttemptAt,last_success_at lastSuccessAt,record_count recordCount,error
-        FROM usage_sync_state WHERE machine_id=? AND provider_id=?`).get(source.machineId, customAgentId(source)) as CustomSourceState | undefined),
-    }));
+    const rows = db.prepare(`SELECT ${columns},
+      COALESCE(s.status, 'no-data') status, s.last_attempt_at lastAttemptAt,
+      s.last_success_at lastSuccessAt, COALESCE(s.record_count, 0) recordCount, s.error
+      FROM custom_usage_sources c LEFT JOIN usage_sync_state s
+        ON s.machine_id=c.machine_id AND s.provider_id='custom-' || c.id
+      ORDER BY c.machine_name, c.name`).all() as Array<CustomSource & CustomSourceState>;
+    return rows.map(source => ({ ...source, enabled: Boolean(source.enabled) }));
   }
 
   async function syncMachine(machine: { id: string; status: string }, signal?: AbortSignal) {

@@ -102,6 +102,54 @@ describe("custom adapter protocol", () => {
 });
 
 describe("custom source CLI and real storage", () => {
+  it("keeps gateway estimates consistent through import and later catalog repricing", async () => {
+    const h = await setup();
+    const catalog = (input: number) => ({ openai: { name: "OpenAI", models: {
+      "gpt-5.6-sol": { id: "gpt-5.6-sol", cost: { input, output: 8 } },
+    } } });
+    setPricingCatalog(catalog(1), "gateway-one");
+    h.setOutput(JSON.stringify(event({ modelProviderId: "cliproxy", model: "gpt-5.6-sol-high",
+      uncachedInputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0 })));
+    const added = await h.add();
+    expect(added.data.sample[0]).toMatchObject({ costUsd: 1, pricingStatus: "models-dev-alias" });
+    expect(h.rows()[0]).toMatchObject({ model_provider_id: "cliproxy", cost_usd: 1 });
+    expect((await h.dashboard()).records[0]).toMatchObject({ costUsd: 1, unknownPricedTokens: 0 });
+    h.setOutput("");
+    setPricingCatalog(catalog(2), "gateway-two");
+    await h.run("sync");
+    expect((await h.dashboard()).records[0]).toMatchObject({ costUsd: 2, unknownPricedTokens: 0 });
+  });
+  it("reports only retained scan records after an expired correction", async () => {
+    const h = await setup();
+    await h.add();
+    h.setOutput(JSON.stringify(event({ timestamp: "2020-01-01T00:00:00Z" })));
+    expect((await h.run("test", ["--name", "Example", "--adapter", source.adapter])).data.recordCount).toBe(1);
+    expect((await h.add()).data).toMatchObject({ recordCount: 0, processedTokens: 0, sample: [] });
+    expect(h.rows()).toEqual([]);
+    expect((await h.run("sync")).data).toEqual({ recordCount: 0, processedTokens: 0, sample: [] });
+  });
+  it("reports machine discovery failures in settings while the dashboard keeps its fallback", async () => {
+    const h = await setup();
+    vi.mocked(h.bb.sdk.hosts.list).mockRejectedValue(new Error("Host list unavailable"));
+    await expect(h.settings()).rejects.toThrow("Host list unavailable");
+    expect((await h.dashboard()).machines).toEqual([]);
+  });
+  it("collects built-ins on all machines before waiting on a custom adapter", async () => {
+    const h = await setup();
+    await h.add();
+    const directory = vi.spyOn(h.bb.sdk.hosts, "directory").mockRejectedValue(new Error("No fixture logs"));
+    let release!: (value: ReturnType<typeof h.response>) => void;
+    h.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    h.trigger();
+    try {
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      expect(directory.mock.calls.map(([input]) => input.hostId)).toEqual(["host-1", "host-2"]);
+    } finally {
+      release?.(h.response());
+      await vi.waitFor(async () => expect((await h.dashboard()).sync.running).toBe(false));
+    }
+  });
+
   it("lists machines and registered sources with status for the settings page", async () => {
     const h = await setup();
     expect(rpcContract.customSources.output.parse(await h.settings())).toMatchObject({ sources: [], machines: [{ id: "host-1" }, { id: "host-2" }] });

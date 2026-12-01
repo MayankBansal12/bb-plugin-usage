@@ -100,7 +100,9 @@ used when available, otherwise the SDK provider's. Matching Cursor accounts on
 different machines are still grouped into one card. Each machine's subscription
 query may take up to 20 seconds.
 
-Requires BB 0.36 or newer.
+Requires BB 0.36 or newer. Replacing an existing composer draft from **Add with bb**
+or **Fix with bb** needs a BB build with SDK 0.6.214 or newer. On older builds,
+clear an existing draft before using these actions.
 
 ```sh
 bb plugin install git:https://github.com/MayankBansal12/bb-plugin-usage.git@main --yes
