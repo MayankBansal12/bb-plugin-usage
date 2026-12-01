@@ -148,7 +148,7 @@ export function CustomAgentsSettings() {
                   <ProviderLogo id={`custom-${agent.id}`} name={agent.name} />
                   <span className="min-w-0 break-words font-medium">{agent.name}</span>
                   <span className="text-xs text-muted-foreground">{records.toLocaleString()} records</span>
-                  <span className="flex flex-1 flex-wrap justify-end gap-x-3 gap-y-1">
+                  <span className="order-last flex basis-full flex-wrap gap-x-3 gap-y-1 pl-7 sm:order-none sm:flex-1 sm:basis-auto sm:justify-end sm:pl-0">
                     {agent.sources.map(source => {
                       const machine = machines.find(machine => machine.id === source.machineId);
                       const status = !source.enabled ? "paused" : !machine ? "removed"
@@ -163,7 +163,7 @@ export function CustomAgentsSettings() {
                     })}
                   </span>
                   {failed.length > 0 ? (
-                    <Button size="sm" variant="outline" onClick={() => openChat(fixCustomAgentPrompt({
+                    <Button size="sm" variant="outline" className="ml-auto sm:ml-0" onClick={() => openChat(fixCustomAgentPrompt({
                       id: agent.id, name: agent.name, error: failed[0].error,
                       machines: failed.map(source => ({ id: source.machineId, name: source.machineName })),
                     }))}>Fix with bb</Button>
