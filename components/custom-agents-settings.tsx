@@ -81,7 +81,7 @@ export function CustomAgentsSettings() {
   const targets = machines.filter(machine => connected(machine) && chosen.has(machine.id));
   const canAdd = name.trim().length > 0 && targets.length > 0;
 
-  const openChat = (initialPrompt: string) => navigate.toCompose({ initialPrompt, focusPrompt: true });
+  const openChat = (initialPrompt: string) => navigate.toCompose({ initialPrompt, focusPrompt: true, experimental_replacePrompt: true });
   const agents = useMemo(() => groupCustomAgents(sources ?? []), [sources]);
   const logoCatalog = useMemo(() => agents.map(agent => ({
     id: `custom-${agent.id}`, name: agent.name, ...(agent.logoUrl ? { logoUrl: agent.logoUrl } : {}),

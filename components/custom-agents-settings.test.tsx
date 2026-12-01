@@ -78,7 +78,7 @@ describe("custom agents settings section", () => {
     await fill("Goose", "Goose");
     await send();
     expect(sdk.navigate.toCompose).toHaveBeenLastCalledWith({
-      initialPrompt: expect.stringContaining("- Machines: Laptop (laptop), Server (server)"), focusPrompt: true,
+      initialPrompt: expect.stringContaining("- Machines: Laptop (laptop), Server (server)"), focusPrompt: true, experimental_replacePrompt: true,
     });
     // Make the selection explicit, then disconnect its only chosen machine.
     await act(async () => { checkboxes()[1].click(); });
@@ -93,7 +93,7 @@ describe("custom agents settings section", () => {
     await act(async () => { checkboxes()[1].click(); });
     await send();
     expect(sdk.navigate.toCompose).toHaveBeenCalledWith({
-      initialPrompt: expect.stringContaining("- Machines: Server (server)\n"), focusPrompt: true,
+      initialPrompt: expect.stringContaining("- Machines: Server (server)\n"), focusPrompt: true, experimental_replacePrompt: true,
     });
   });
   it("shows an empty result and a failed load without leaving a loading message", async () => {
@@ -126,6 +126,9 @@ describe("custom agents settings section", () => {
     expect(container.textContent).toContain("Paused");
     const fix = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Fix with bb")!;
     await act(async () => { fix.click(); });
+    expect(sdk.navigate.toCompose).toHaveBeenCalledWith({
+      initialPrompt: expect.any(String), focusPrompt: true, experimental_replacePrompt: true,
+    });
     const prompt = sdk.navigate.toCompose.mock.calls[0][0].initialPrompt;
     expect(prompt).toContain("- Failing on: Server (server)");
     expect(prompt).toContain("Missing adapter");
