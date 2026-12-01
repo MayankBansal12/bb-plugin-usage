@@ -89,9 +89,6 @@ function localDayOf(value: string): string {
     : `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
 }
 
-// Only the working directory's final segment is recorded, so usage can be
-// grouped by project without storing the machine's directory layout.
-
 function isoTimestamp(value: unknown): string | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     const parsed = new Date(value);

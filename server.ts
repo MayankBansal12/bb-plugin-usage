@@ -36,6 +36,12 @@ const usageRecordSchema = z.object({
   cacheWriteTokens: z.number().int(), uncachedInputTokens: z.number().int(), outputTokens: z.number().int(),
 });
 const filterOptionSchema = z.object({ id: z.string(), name: z.string(), status: z.string().optional(), logoUrl: z.string().optional() });
+const customSourceStatusSchema = z.object({
+  id: z.string(), name: z.string(), machineId: z.string(), machineName: z.string(), adapter: z.string(),
+  enabled: z.boolean(), logoUrl: z.string().optional(), status: z.string().optional(), lastSuccessAt: z.string().nullable().optional(),
+  recordCount: z.number().int().optional(), error: z.string().nullable().optional(),
+  lastAttemptAt: z.string().nullable().optional(),
+});
 const sourceStateSchema = z.object({
   machineId: z.string(), agentId: z.string(), status: z.string(), lastAttemptAt: z.string().nullable(),
   lastSuccessAt: z.string().nullable(), recordCount: z.number().int(), error: z.string().nullable(),
@@ -77,6 +83,9 @@ export const rpcContract = defineRpcContract({
     limits: z.array(providerLimitSchema), accountPoolError: z.string().nullable(),
   }) },
   sync: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
+  customSources: { input: z.null(), output: z.object({
+    machines: z.array(filterOptionSchema), sources: z.array(customSourceStatusSchema),
+  }) },
 });
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -1090,12 +1099,11 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const collectorSettings = await settings.get();
-      for (const machine of machines) {
-        if (serviceSignal?.aborted) throw serviceSignal.reason;
-        await customSources.syncMachine(machine, serviceSignal);
+      // Collect each machine's built-in sources before its custom adapters.
+      const syncBuiltins = async (machine: (typeof machines)[number]) => {
         if (machine.status !== "connected") {
           for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
-          continue;
+          return;
         }
         let home: string;
         try {
@@ -1106,7 +1114,7 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (error) {
           const message = `Machine home directory could not be resolved: ${errorMessage(error)}`;
           for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "unavailable", countForMachine(db, machine.id, agent.id), message, false);
-          continue;
+          return;
         }
         await Promise.all([
           syncJsonAgent(bb, db, machine, home, "codex", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
@@ -1125,6 +1133,11 @@ export default async function plugin(bb: BbPluginApi) {
           syncGrokLimits(bb, db, machine, timeoutSignal(60_000, serviceSignal)),
           syncOpenCodeGo(bb, db, machine, timeoutSignal(OPENCODE_GO_SYNC_TIMEOUT_MS, serviceSignal)),
         ]);
+      };
+      for (const machine of machines) {
+        if (serviceSignal?.aborted) throw serviceSignal.reason;
+        await syncBuiltins(machine);
+        await customSources.syncMachine(machine, serviceSignal);
       }
       return new Date().toISOString();
     });
@@ -1235,6 +1248,13 @@ export default async function plugin(bb: BbPluginApi) {
     sync() {
       void syncAll().catch((error) => bb.log.error(`Usage sync failed: ${errorMessage(error)}`));
       return { ok: true as const };
+    },
+    async customSources() {
+      const machines = await loadMachines();
+      return {
+        machines,
+        sources: customSources.status(),
+      };
     },
   });
 

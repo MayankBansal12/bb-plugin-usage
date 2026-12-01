@@ -7,6 +7,7 @@ import { usageHostContract } from "./host-contract";
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type ResolvedSource = CustomSourceInput & { machineName: string };
 export type CustomSource = ResolvedSource & { enabled: number };
+type CustomSourceState = { status: string; lastAttemptAt: string | null; lastSuccessAt: string | null; recordCount: number; error: string | null };
 export const customSourcesMigration = `CREATE TABLE custom_usage_sources (
   id TEXT NOT NULL, machine_id TEXT NOT NULL, machine_name TEXT NOT NULL,
   name TEXT NOT NULL, adapter TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -138,7 +139,7 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
     return list().map(source => ({
       ...source, enabled: Boolean(source.enabled),
       ...(db.prepare(`SELECT status,last_attempt_at lastAttemptAt,last_success_at lastSuccessAt,record_count recordCount,error
-        FROM usage_sync_state WHERE machine_id=? AND provider_id=?`).get(source.machineId, customAgentId(source)) as object | undefined),
+        FROM usage_sync_state WHERE machine_id=? AND provider_id=?`).get(source.machineId, customAgentId(source)) as CustomSourceState | undefined),
     }));
   }
 

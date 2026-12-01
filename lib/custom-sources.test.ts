@@ -26,7 +26,7 @@ async function setup() {
   const db = new Database(":memory:");
   closes.push(() => db.close());
   let cli: ReturnType<typeof customSourcesCli>;
-  let handlers: { dashboard(): Promise<any>; sync(): unknown };
+  let handlers: { dashboard(): Promise<any>; sync(): unknown; customSources(): Promise<any> };
   let service: { start(signal: AbortSignal): Promise<void> };
   let migrations = 0;
   let output = JSON.stringify(event());
@@ -60,6 +60,7 @@ async function setup() {
   return { db, bb, collect, machines, run, add, rows, response,
     setOutput: (text: string) => { output = text; },
     dashboard: () => handlers!.dashboard(), trigger: () => handlers!.sync(),
+    settings: () => handlers!.customSources(),
     restart: () => plugin(bb),
   };
 }
@@ -101,6 +102,18 @@ describe("custom adapter protocol", () => {
 });
 
 describe("custom source CLI and real storage", () => {
+  it("lists machines and registered sources with status for the settings page", async () => {
+    const h = await setup();
+    expect(rpcContract.customSources.output.parse(await h.settings())).toMatchObject({ sources: [], machines: [{ id: "host-1" }, { id: "host-2" }] });
+    await h.add(["--logo-url", "https://agent.example/logo.svg"]);
+    const result = rpcContract.customSources.output.parse(await h.settings());
+    expect(result.sources).toEqual([expect.objectContaining({
+      id: "example", name: "Example", machineId: "host-1", machineName: "Laptop", enabled: true,
+      status: "ready", recordCount: 1, logoUrl: "https://agent.example/logo.svg",
+    })]);
+    await h.run("disable");
+    expect((await h.settings()).sources[0]).toMatchObject({ enabled: false, status: "paused" });
+  });
   it("preserves per-request cost precision through storage, aggregation and repricing", async () => {
     const h = await setup();
     h.setOutput(Array.from({ length: 10_000 }, (_, i) => JSON.stringify(event({

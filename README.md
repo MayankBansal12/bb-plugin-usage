@@ -24,37 +24,19 @@ Track coding-agent token usage and estimated API cost across every machine enrol
 
 ### Custom coding agents
 
-Ask your assistant: **“Use the usage-custom-source skill to track MyAgent on
-my laptop.”** The bundled skill guides it through finding native usage data,
-writing a small persistent Node adapter, validating accounting, and registering
-the source. No plugin rebuild is needed for each new agent. After setup it
-appears in the existing dashboard and syncs automatically every 15 minutes.
-Known agent names use bundled logos. For other agents, the assistant can discover
-an official logo/favicon and register its HTTPS image URL with `--logo-url`.
-Unknown agents use an initial; failed images fall back to a bundled mark or initial. Omit the
-option on updates to preserve it, or pass `--logo-url ''` to clear that
-registration. Matching source slugs share a dashboard logo: the first saved URL
-ordered by machine ID wins, so another machine's URL may remain after clearing.
+Track any other coding agent from the plugin's settings: under **Custom coding
+agents**, enter its name and (optionally) where it stores usage data, pick the
+machines, and choose **Add with bb**. A chat opens with the request filled in.
+bb then follows the bundled [usage-custom-source skill](skills/usage-custom-source/SKILL.md):
+it reads the agent's usage data, writes a small adapter on each machine, tests
+it, and adds it, using a built-in logo or the official one it finds. The agent
+then shows up in the dashboard and syncs every 15 minutes. Any bb chat works
+too: “Use the usage-custom-source skill to add Goose to Usage.”
 
-Adapters run on the explicitly selected enrolled machine. Their standard JSONL
-output contains usage metadata only. See the [setup skill](skills/usage-custom-source/SKILL.md)
-and [adapter contract](skills/usage-custom-source/references/adapter-contract.md).
-
-```sh
-bb machine list --json
-bb usage source test myagent --name "MyAgent" --machine HOST_ID --adapter /absolute/path/adapter.mjs --json
-bb usage source add myagent --name "MyAgent" --machine HOST_ID --adapter /absolute/path/adapter.mjs --json
-bb usage source sync myagent --machine HOST_ID --json
-bb usage source list --json
-bb usage source disable myagent --machine HOST_ID --json
-```
-
-`test` imports nothing. `add` validates and imports immediately; repeat it with
-the same ID and machine to update/re-enable. Repeated syncs replace matching
-records, including corrections, without double counting. Failed updates keep
-the previous configuration; failed/empty scans and disablement preserve
-retained history. Token/cost history requires actual native usage data;
-subscription limits and reset cards are separate provider integrations.
+Adapters print usage numbers only (see the [adapter contract](skills/usage-custom-source/references/adapter-contract.md)).
+Re-syncing replaces matching record IDs without double counting, and a failed update or disable keeps history.
+The `bb usage source` commands (`test`, `add`, `sync`, `list`, `disable`) manage
+sources directly.
 
 ### Built-in sources
 
