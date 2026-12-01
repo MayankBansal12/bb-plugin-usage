@@ -1,8 +1,9 @@
 # Adapter protocol v1
 
 The plugin runs `node /absolute/path/adapter.mjs --since YYYY-MM-DD` on the
-registered machine, without a shell. Node must be available there. The cutoff
-is approximately 365 days ago; the dashboard shows up to 90 days. Emit retained
+registered machine, without a shell. The adapter path is resolved through symlinks
+and stored as its canonical absolute .mjs path. Node must be available there. Await any helper processes before exiting. The cutoff
+is the same server-local calendar day used by the 365-day retention policy; the dashboard shows up to 90 days. Emit retained
 native usage on every run, including corrections, filtered by this cutoff.
 Use absolute paths or paths derived from the adapter file/home, never the cwd.
 
@@ -40,13 +41,14 @@ scan and preserves the last successful data. Never advance a destructive cursor.
 
 Identity is `(machine ID, source slug, record ID)`. Reruns replace matching
 records, including lower/zero counts or corrected timestamps. Absent records
-remain until normal history retention expires. Moving/renaming the adapter
+remain until a successful rescan prunes them by the retention cutoff. Paused
+and offline sources keep their stored history until scanned again. Moving/renaming the adapter
 with the same source slug preserves this identity. Copies on different machines
 are separate sources: do not register the same synced logs twice.
 
 Limits: 60 seconds per scan, 4 MiB combined stdout/stderr, 10,000 records, and
 100 registered custom sources. Exceeding a limit fails the scan; no truncation
-or partial import occurs. For large histories, emit one record per day/model/
+or partial import occurs. For large histories, choose aggregation at initial setup: emit one record per day/model/
 provider/project/**cost mode** using a stable bucket ID. Keep records with
 recorded USD separate from those needing estimates: summing only known costs
 in a mixed bucket would suppress estimation for the other requests. Recompute
@@ -55,6 +57,9 @@ between buckets, also emit the old bucket with its corrected totals (zero if
 empty); omitting it deliberately preserves its previous usage. Choose request
 or bucket IDs at initial setup and keep
 that scheme stable; switching schemes would create additional records.
+If an existing source hits a limit, replay fewer days using the same IDs.
+Start a different aggregation scheme only on a new, non-overlapping day;
+never re-emit already imported requests as new daily buckets.
 
 Before registering, prove native sample totals agree with the normalized
 output. Schema validation alone cannot detect a wrong interpretation of an

@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -31,14 +31,40 @@ describe("custom adapter execution", () => {
     return path;
   }
   it("passes paths and arguments without a shell and keeps stderr out of JSONL", async () => {
-    const path = adapter("console.error('private diagnostic'); console.log(JSON.stringify({args: process.argv.slice(2)}));");
+    const path = adapter(`console.error('private diagnostic'); console.log(JSON.stringify({
+      version: 1, id: JSON.stringify(process.argv.slice(2)), timestamp: '2026-01-01T00:00:00Z',
+      modelProviderId: 'unknown', model: 'unknown', project: '/private/work/app',
+      uncachedInputTokens: 1, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1
+    }));`);
     const result = await runCustomAdapter(path, "2026-01-01", new AbortController().signal);
-    expect(JSON.parse(result.output)).toEqual({ args: ["--since", "2026-01-01"] });
-    expect(result.output).not.toContain("private");
+    expect(JSON.parse(result.events[0].id)).toEqual(["--since", "2026-01-01"]);
+    expect(result.events[0].project).toBe("app");
+    expect(JSON.stringify(result)).not.toContain("private");
+    const alias = join(tempDir(), "alias.mjs");
+    symlinkSync(path, alias);
+    expect((await runCustomAdapter(alias, "2026-01-01", new AbortController().signal)).adapter).toBe(result.adapter);
   });
   it("rejects nonzero exit without relaying private output", async () => {
     const path = adapter("console.log('partial private usage'); console.error('secret'); process.exit(2);");
     await expect(runCustomAdapter(path, "2026-01-01", new AbortController().signal)).rejects.toThrow("Adapter exited with code 2.");
+  });
+  it("rejects invalid UTF-8 and accepts multibyte identities split across chunks", async () => {
+    const row = JSON.stringify({ version: 1, id: "request-😀", timestamp: "2026-01-01T00:00:00Z",
+      modelProviderId: "unknown", model: "unknown", uncachedInputTokens: 1,
+      cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 1 });
+    const invalid = adapter(`process.stdout.write(Buffer.concat([Buffer.from('{"id":"'), Buffer.from([255]), Buffer.from('"}') ]));`);
+    await expect(runCustomAdapter(invalid, "2026-01-01", new AbortController().signal)).rejects.toThrow("Adapter output is not valid UTF-8.");
+    const valid = adapter(`const bytes = Buffer.from(${JSON.stringify(row)});
+      const split = bytes.indexOf(Buffer.from('😀')) + 1;
+      process.stdout.write(bytes.subarray(0, split));
+      setTimeout(() => process.stdout.write(bytes.subarray(split)), 10);`);
+    expect((await runCustomAdapter(valid, "2026-01-01", new AbortController().signal)).events[0].id).toBe("request-😀");
+  });
+  it("rejects extra content on the host without including it in the error", async () => {
+    const path = adapter(`console.log(JSON.stringify({ message: 'private transcript' }));`);
+    await expect(runCustomAdapter(path, "2026-01-01", new AbortController().signal)).rejects.toThrow(/invalid usage fields/);
+    try { await runCustomAdapter(path, "2026-01-01", new AbortController().signal); }
+    catch (error) { expect(String(error)).not.toContain("private transcript"); }
   });
   it("bounds stdout and stderr rather than importing truncated output", async () => {
     for (const stream of ["stdout", "stderr"]) {

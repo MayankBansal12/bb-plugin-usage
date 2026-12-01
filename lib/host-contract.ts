@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { customSourceInput } from "./custom-usage-contract";
+import { customSourceInput, customUsageEvent } from "./custom-usage-contract";
 
 export const HOST_COMMAND_OUTPUT_MAX_BYTES = 900_000;
 
@@ -10,7 +10,7 @@ export const HOST_COMMAND_OUTPUT_MAX_BYTES = 900_000;
 export const usageHostContract = defineRpcContract({
   custom: {
     input: z.object({ adapter: customSourceInput.shape.adapter, since: z.iso.date() }),
-    output: z.object({ output: z.string() }),
+    output: z.object({ adapter: z.string(), events: z.array(customUsageEvent).max(10_000) }),
   },
   run: {
     input: z.object({ command: z.string().min(1) }),

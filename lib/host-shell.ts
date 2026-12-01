@@ -1,10 +1,10 @@
 import { experimental_execHostFile, experimental_spawnHostProcess } from "@get-bb/plugin-sdk/process";
 import { randomUUID } from "node:crypto";
-import { rm, writeFile } from "node:fs/promises";
+import { realpath, rm, writeFile } from "node:fs/promises";
 import { constants, homedir } from "node:os";
 import { isAbsolute, join, win32 } from "node:path";
 import { HOST_COMMAND_OUTPUT_MAX_BYTES } from "./host-contract";
-import { CUSTOM_OUTPUT_MAX_BYTES, CUSTOM_TIMEOUT_MS } from "./custom-usage-contract";
+import { CUSTOM_OUTPUT_MAX_BYTES, CUSTOM_TIMEOUT_MS, customSourceInput, parseCustomEvents } from "./custom-usage-contract";
 
 export type HostShellResult =
   | { status: "exited"; exitCode: number; output: string }
@@ -78,12 +78,13 @@ export async function runCustomAdapter(adapter: string, since: string, signal: A
   if (!isAbsolute(adapter) || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(adapter))) {
     throw new Error("Adapter path must be absolute on the selected machine's operating system.");
   }
+  adapter = customSourceInput.shape.adapter.parse(await realpath(adapter));
   const result = await runProcess("node", [adapter, "--since", since],
     AbortSignal.any([signal, AbortSignal.timeout(CUSTOM_TIMEOUT_MS)]), CUSTOM_OUTPUT_MAX_BYTES, true);
-  if (result.status === "output-limit") throw new Error("Adapter output exceeds 4 MiB. Emit daily aggregates or a smaller history window.");
+  if (result.status === "output-limit") throw new Error("Adapter output exceeds 4 MiB. Replay fewer days with the same record IDs; do not change IDs for imported usage.");
   // Stderr may contain native log content or credentials; never relay it.
   if (result.exitCode !== 0) throw new Error(`Adapter exited with code ${result.exitCode}. Run it on its machine to inspect the error.`);
-  return { output: result.output };
+  return { adapter, events: parseCustomEvents(result.output) };
 }
 
 function runProcess(command: string, args: string[], signal: AbortSignal,
@@ -131,10 +132,18 @@ function runProcess(command: string, args: string[], signal: AbortSignal,
       if (!windows) stopProcessTree(child.pid, false);
     });
     child.once("close", (code, signal) => {
+      let output: string;
+      try {
+        const bytes = Buffer.concat(chunks);
+        output = stdoutOnly ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : bytes.toString("utf8");
+      } catch {
+        settle(new Error("Adapter output is not valid UTF-8."));
+        return;
+      }
       settle({
         status: "exited",
         exitCode: code ?? 128 + (signal ? constants.signals[signal] : 0),
-        output: Buffer.concat(chunks).toString("utf8"),
+        output,
       });
     });
   });

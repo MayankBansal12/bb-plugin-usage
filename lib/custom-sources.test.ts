@@ -1,20 +1,26 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import plugin from "../server";
+import plugin, { rpcContract } from "../server";
 import { customSourcesCli } from "./custom-sources-cli";
-import { parseCustomUsage } from "./custom-usage";
+import { customUsageRecords } from "./custom-usage";
+import { parseCustomEvents } from "./custom-usage-contract";
+import { runCustomAdapter } from "./host-shell";
+import { mkdtempSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { resetPricingCatalog, setPricingCatalog } from "./pricing";
 
 const source = { id: "example", name: "Example", machineId: "host-1", machineName: "Laptop", adapter: "/adapters/example.mjs" };
 const event = (overrides = {}) => ({
-  version: 1, id: "session:request", timestamp: new Date().toISOString(),
+  version: 1 as const, id: "session:request", timestamp: new Date().toISOString(),
   modelProviderId: "unknown-vendor", model: "unknown-model", project: "app",
   uncachedInputTokens: 60, cachedInputTokens: 40, cacheWriteTokens: 0, outputTokens: 20,
   ...overrides,
 });
+const parseCustomUsage = (output: string, input: typeof source) => customUsageRecords(parseCustomEvents(output), input);
 const closes: Array<() => void> = [];
-afterEach(() => { for (const close of closes.splice(0)) close(); resetPricingCatalog(); });
+afterEach(() => { for (const close of closes.splice(0)) close(); resetPricingCatalog(); vi.restoreAllMocks(); });
 
 async function setup() {
   const db = new Database(":memory:");
@@ -24,7 +30,8 @@ async function setup() {
   let service: { start(signal: AbortSignal): Promise<void> };
   let migrations = 0;
   let output = JSON.stringify(event());
-  const collect = vi.fn(async (_method: string, _args: unknown, _options: unknown): Promise<any> => ({ output }));
+  const response = () => ({ adapter: source.adapter, events: parseCustomEvents(output) });
+  const collect = vi.fn(async (_method: string, args: any, _options: any): Promise<any> => ({ ...response(), adapter: args.adapter }));
   const machines = [
     { id: "host-1", name: "Laptop", status: "connected" },
     { id: "host-2", name: "Desktop", status: "connected" },
@@ -37,20 +44,20 @@ async function setup() {
     } },
     cli: { register: (registered: typeof cli) => { cli = registered; } },
     rpc: { register: (_contract: unknown, registered: typeof handlers) => { handlers = registered; } },
-    sdk: { hosts: { list: async () => machines, directory: async () => ({ directory: "/home/user" }) } },
+    sdk: { hosts: { list: vi.fn(async () => machines), directory: async () => ({ directory: "/home/user" }) } },
     hosts: { experimental_client: () => ({ call: collect }) },
     realtime: { publish: vi.fn() },
     background: { service: (_name: string, registered: typeof service) => { service = registered; } },
     log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as unknown as BbPluginApi;
   await plugin(bb);
-  async function run(command: string, options: string[] = [], id = "example", machine = "host-1") {
-    const result = await cli!.run(["source", command, ...(command === "list" ? [] : [id, "--machine", machine]), ...options, "--json"], {});
+  async function run(command: string, options: string[] = [], id = "example", machine = "host-1", signal?: AbortSignal) {
+    const result = await cli!.run(["source", command, ...(command === "list" ? [] : [id, "--machine", machine]), ...options, "--json"], { signal });
     return { ...result, data: JSON.parse(result.stdout || "null") };
   }
   const add = (options: string[] = [], machine = "host-1", id = "example") => run("add", ["--name", "Example", "--adapter", source.adapter, ...options], id, machine);
   const rows = () => db.prepare("SELECT * FROM usage_events ORDER BY event_key").all() as any[];
-  return { db, bb, collect, machines, run, add, rows,
+  return { db, bb, collect, machines, run, add, rows, response,
     setOutput: (text: string) => { output = text; },
     dashboard: () => handlers!.dashboard(), trigger: () => handlers!.sync(),
     restart: () => plugin(bb),
@@ -81,9 +88,155 @@ describe("custom adapter protocol", () => {
     expect(() => parseCustomUsage(`${row}\n{"private":"transcript`, source)).toThrow("Adapter line 2: invalid JSON.");
     expect(() => parseCustomUsage(" ".repeat(4 * 1024 * 1024 + 1), source)).toThrow(/exceeds/);
   });
+  it("keeps prototype-like provider and model identifiers unpriced", () => {
+    const [row] = parseCustomUsage(JSON.stringify(event({ modelProviderId: "constructor", model: "constructor" })), source);
+    expect(row.pricingStatus).toBe("unknown");
+    expect(row.modelProviderId).toBe("constructor");
+    expect(parseCustomUsage(JSON.stringify(event({ modelProviderId: "thaura", model: "constructor" })), source)[0].pricingStatus).toBe("unknown");
+  });
+  it("advises preserving existing identities when the record limit is exceeded", () => {
+    const output = Array.from({ length: 10_001 }, (_, id) => JSON.stringify(event({ id: String(id) }))).join("\n");
+    expect(() => parseCustomEvents(output)).toThrow(/same record IDs/);
+  });
 });
 
 describe("custom source CLI and real storage", () => {
+  it("preserves per-request cost precision through storage, aggregation and repricing", async () => {
+    const h = await setup();
+    h.setOutput(Array.from({ length: 10_000 }, (_, i) => JSON.stringify(event({
+      id: String(i), modelProviderId: "thaura", model: "thaura", costUsd: 0.0000004,
+    }))).join("\n"));
+    expect((await h.add()).exitCode).toBe(0);
+    expect(h.rows()[0].logged_cost_usd).toBe(0.0000004);
+    const total = () => (h.db.prepare("SELECT SUM(cost_usd) total FROM usage_events").get() as { total: number }).total;
+    expect(total()).toBeCloseTo(0.004, 12);
+    h.setOutput("");
+    await h.run("sync");
+    expect(total()).toBeCloseTo(0.004, 12);
+    expect((await h.dashboard()).records[0].costUsd).toBeCloseTo(0.004, 12);
+    setPricingCatalog({ vendor: { models: { tiny: { id: "tiny", cost: { input: 0.1, output: 0.1 } } } } }, "tiny");
+    const [row] = parseCustomUsage(JSON.stringify(event({ modelProviderId: "vendor", model: "tiny", uncachedInputTokens: 1, cachedInputTokens: 0, outputTokens: 0 })), source);
+    expect(row.costUsd).toBeCloseTo(0.0000001, 15);
+  });
+  it("rolls back a scan that would overflow retained totals and keeps the dashboard readable", async () => {
+    const h = await setup();
+    const batch = (prefix: string) => Array.from({ length: 1200 }, (_, i) => JSON.stringify(event({
+      id: `${prefix}-${i}`, modelProviderId: "thaura", model: "thaura",
+      uncachedInputTokens: 1e12, cachedInputTokens: 1e12, cacheWriteTokens: 1e12, outputTokens: 1e12,
+    }))).join("\n");
+    h.setOutput(batch("first"));
+    expect((await h.add()).exitCode).toBe(0);
+    h.setOutput(batch("second"));
+    expect((await h.run("sync")).exitCode).toBe(1);
+    expect(h.rows()).toHaveLength(1200);
+    expect(rpcContract.dashboard.output.safeParse(await h.dashboard()).success).toBe(true);
+  });
+  it("queues add before host lookup so a later disable remains final, and refreshes machine names", async () => {
+    const h = await setup();
+    await h.add();
+    let release!: (value: typeof h.machines) => void;
+    vi.mocked(h.bb.sdk.hosts.list).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }) as any);
+    const adding = h.add();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const disabling = h.run("disable");
+    release(h.machines);
+    expect((await adding).exitCode).toBe(0);
+    expect((await disabling).exitCode).toBe(0);
+    expect((await h.run("sync")).data).toMatchObject({ skipped: true });
+    await h.add();
+    h.machines[0].name = "Renamed laptop";
+    await h.run("sync");
+    expect((await h.run("list")).data[0].machineName).toBe("Renamed laptop");
+    expect((await h.dashboard()).records[0].machineName).toBe("Renamed laptop");
+  });
+  it("does not queue a read-only candidate test ahead of disable", async () => {
+    const h = await setup();
+    await h.add();
+    let release!: (value: ReturnType<typeof h.response>) => void;
+    h.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const testing = h.run("test", ["--name", "Candidate", "--adapter", "/candidate.mjs"]);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    try {
+      await vi.waitFor(async () => expect((await h.run("disable")).exitCode).toBe(0));
+    } finally { release(h.response()); }
+    expect((await testing).exitCode).toBe(0);
+    expect((await h.run("list")).data[0]).toMatchObject({ enabled: false, name: "Example" });
+  });
+  it("preserves health on caller cancellation but reports an adapter deadline", async () => {
+    const h = await setup();
+    await h.add();
+    const before = (await h.run("list")).data;
+    vi.mocked(h.bb.realtime.publish).mockClear();
+    h.collect.mockImplementation((_method, _args, options) => new Promise((_, reject) => {
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    }));
+    const caller = new AbortController();
+    const cancelled = h.run("sync", [], "example", "host-1", caller.signal);
+    await vi.waitFor(() => expect(h.collect).toHaveBeenCalledTimes(2));
+    caller.abort(new Error("caller stopped"));
+    expect((await cancelled).exitCode).toBe(1);
+    expect((await h.run("list")).data).toEqual(before);
+    expect(h.bb.realtime.publish).not.toHaveBeenCalled();
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const timedOut = h.run("sync");
+    await vi.waitFor(() => expect(h.collect).toHaveBeenCalledTimes(3));
+    deadline.abort(new DOMException("Adapter deadline", "TimeoutError"));
+    expect((await timedOut).exitCode).toBe(1);
+    expect((await h.run("list")).data[0]).toMatchObject({ status: "unavailable", error: "Adapter deadline" });
+    expect(h.rows()).toHaveLength(1);
+  });
+  it("skips cancelled queued scans before host execution", async () => {
+    const h = await setup();
+    await h.add();
+    let release!: (value: ReturnType<typeof h.response>) => void;
+    h.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const first = h.run("sync");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const caller = new AbortController();
+    const queued = h.run("sync", [], "example", "host-1", caller.signal);
+    caller.abort();
+    release(h.response());
+    expect((await first).exitCode).toBe(0);
+    expect((await queued).exitCode).toBe(1);
+    expect(h.collect).toHaveBeenCalledTimes(2);
+    expect((await h.run("list")).data[0].status).toBe("ready");
+  });
+  it("uses the retention cutoff and reports no-data after pruning a stale-only scan", async () => {
+    const h = await setup();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-01T20:00:00Z"));
+      const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 365);
+      const day = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+      h.setOutput(JSON.stringify(event({ timestamp: `${day}T12:00:00Z` })));
+      await h.add();
+      expect(h.collect.mock.calls[0][1].since).toBe(day);
+      expect(h.rows()).toHaveLength(1);
+      h.setOutput(JSON.stringify(event({ timestamp: "2020-01-01T00:00:00Z" })));
+      await h.run("sync");
+      expect((await h.run("list")).data[0]).toMatchObject({ status: "no-data", recordCount: 0 });
+    } finally { vi.useRealTimers(); }
+  });
+  it("rejects aliases of a registered file and leaves the live adapter intact after a failed candidate", async () => {
+    const h = await setup();
+    const dir = mkdtempSync(join(tmpdir(), "usage-candidate-"));
+    closes.push(() => rmSync(dir, { recursive: true, force: true }));
+    const live = join(dir, "live.mjs"), alias = join(dir, "alias.mjs"), candidate = join(dir, "candidate.mjs");
+    writeFileSync(live, `console.log(${JSON.stringify(JSON.stringify(event()))});`);
+    symlinkSync(live, alias);
+    writeFileSync(candidate, "console.log('invalid candidate');");
+    h.collect.mockImplementation((_method, args, options) => runCustomAdapter(args.adapter, args.since, options.signal));
+    const register = (path: string, id = "example", machine = "host-1") => h.run("add", ["--name", "Example", "--adapter", path], id, machine);
+    expect((await register(live)).exitCode).toBe(0);
+    expect((await register(`${dir}/./live.mjs`, "second")).exitCode).toBe(1);
+    expect((await register(alias, "third")).exitCode).toBe(1);
+    expect((await register(candidate)).exitCode).toBe(1);
+    expect((await h.run("sync")).exitCode).toBe(0);
+    expect(h.rows()).toHaveLength(1);
+    expect((await register(live, "example", "host-2")).exitCode).toBe(0);
+    expect(h.rows()).toHaveLength(2);
+  });
   it("persists branding, returns it in the dashboard, and preserves it on ordinary updates", async () => {
     const h = await setup();
     const logo = "https://agent.example/logo.svg";
@@ -209,12 +362,12 @@ describe("custom source CLI and real storage", () => {
   it("serializes a running scan with disable, then prevents further imports", async () => {
     const h = await setup();
     await h.add();
-    let release!: (value: { output: string }) => void;
+    let release!: (value: ReturnType<typeof h.response>) => void;
     h.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     const scan = h.run("sync");
     await vi.waitFor(() => expect(release).toBeTypeOf("function"));
     const disabled = h.run("disable");
-    release({ output: JSON.stringify(event({ outputTokens: 10 })) });
+    release({ ...h.response(), events: [event({ outputTokens: 10 })] });
     await Promise.all([scan, disabled]);
     expect((await h.run("list")).data[0]).toMatchObject({ enabled: false, status: "paused" });
     const count = h.collect.mock.calls.length;
@@ -225,12 +378,12 @@ describe("custom source CLI and real storage", () => {
     const h = await setup();
     const insert = h.db.prepare("INSERT INTO custom_usage_sources (id,machine_id,machine_name,name,adapter,enabled) VALUES (?, 'host-1', 'Laptop', 'Existing', ?, 1)");
     for (let i = 0; i < 99; i++) insert.run(`existing-${i}`, `/existing-${i}.mjs`);
-    const releases: Array<(value: { output: string }) => void> = [];
+    const releases: Array<(value: ReturnType<typeof h.response>) => void> = [];
     h.collect.mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));
     const first = h.run("add", ["--name", "One", "--adapter", "/one.mjs"], "one");
     const second = h.run("add", ["--name", "Two", "--adapter", "/two.mjs"], "two");
     await vi.waitFor(() => expect(releases).toHaveLength(2));
-    releases.forEach(resolve => resolve({ output: JSON.stringify(event()) }));
+    releases.forEach(resolve => resolve(h.response()));
     const results = await Promise.all([first, second]);
     expect(results.map(result => result.exitCode).sort()).toEqual([0, 1]);
     expect((await h.run("list")).data).toHaveLength(100);

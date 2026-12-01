@@ -30,11 +30,20 @@ test("production host bundle runs the shipped custom adapter example", async (t)
     sessionId: "s1", requestId: "r1", timestamp: "2026-11-08T12:00:00+05:30",
     provider: "example", model: "test", inputTokens: 100, cachedTokens: 40, outputTokens: 20, costUsd: 0,
   }) + "\n");
-  const { output } = await host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) });
-  assert.deepEqual(JSON.parse(output), {
+  const result = await host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(result.adapter, adapter);
+  assert.deepEqual(result.events[0], {
     version: 1, id: '["s1","r1"]', timestamp: "2026-11-08T12:00:00+05:30", modelProviderId: "example", model: "test",
     uncachedInputTokens: 60, cachedInputTokens: 40, cacheWriteTokens: 0, outputTokens: 20, costUsd: 0,
   });
+  const row = { ...result.events[0], project: "/private/work/project" };
+  writeFileSync(adapter, `console.log(${JSON.stringify(JSON.stringify(row))});`);
+  const normalized = await host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(normalized.events[0].project, "project");
+  assert.doesNotMatch(JSON.stringify(normalized), /private/);
+  writeFileSync(adapter, `console.log(${JSON.stringify(JSON.stringify({ ...row, message: "private transcript" }))});`);
+  await assert.rejects(host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) }),
+    error => /invalid usage fields/.test(error.message) && !/private/.test(error.message));
 });
 
 function temporaryHome(t) {

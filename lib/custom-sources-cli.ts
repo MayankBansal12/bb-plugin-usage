@@ -1,8 +1,8 @@
-import { cliCommand, defineCli, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { cliCommand, defineCli } from "@get-bb/plugin-sdk";
 import { customId, type CustomSourceInput } from "./custom-usage-contract";
 import type { createCustomSources } from "./custom-sources";
 
-export function customSourcesCli(bb: BbPluginApi, sources: ReturnType<typeof createCustomSources>) {
+export function customSourcesCli(sources: ReturnType<typeof createCustomSources>) {
   const selection = {
     machine: { type: "string", required: true, description: "Enrolled machine ID from bb machine list; all paths and execution belong to that machine." },
     json: { type: "boolean", description: "Return JSON." },
@@ -15,12 +15,8 @@ export function customSourcesCli(bb: BbPluginApi, sources: ReturnType<typeof cre
   } as const;
   const positionals = [{ name: "id", required: true, description: "Stable lowercase source slug; reuse it to update or re-enable this source." }] as const;
   const output = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value, null, 2) });
-  async function input(id: string, options: { machine: string; name: string; adapter: string; "logo-url"?: string }, signal?: AbortSignal): Promise<CustomSourceInput> {
-    customId.parse(id);
-    const hosts = await bb.sdk.hosts.list({ signal });
-    const machine = hosts.find(host => host.id === options.machine);
-    if (!machine) throw new Error("Machine is not enrolled. Use an ID from bb machine list.");
-    return { id, machineId: machine.id, machineName: machine.name, name: options.name, adapter: options.adapter, logoUrl: options["logo-url"] };
+  function input(id: string, options: { machine: string; name: string; adapter: string; "logo-url"?: string }): CustomSourceInput {
+    return { id, machineId: options.machine, name: options.name, adapter: options.adapter, logoUrl: options["logo-url"] };
   }
   const cli = defineCli({
     name: "usage", summary: "Set up and manage custom coding-agent usage tracking. See the usage-custom-source skill.",
@@ -34,14 +30,14 @@ export function customSourcesCli(bb: BbPluginApi, sources: ReturnType<typeof cre
         summary: "Run and validate an adapter without registering it or importing records.",
         positionals, options: candidate,
         async run({ positionals: { id }, options }, ctx) {
-          return output(await sources.test(await input(id, options, ctx.signal), ctx.signal));
+          return output(await sources.test(input(id, options), ctx.signal));
         },
       }),
       "source add": cliCommand({
         summary: "Validate, register/update, enable, and immediately import a custom source. Failed updates leave the previous source intact.",
         positionals, options: candidate,
         async run({ positionals: { id }, options }, ctx) {
-          return output(await sources.add(await input(id, options, ctx.signal), ctx.signal));
+          return output(await sources.add(input(id, options), ctx.signal));
         },
       }),
       "source sync": cliCommand({

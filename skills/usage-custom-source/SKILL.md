@@ -60,9 +60,21 @@ Store the adapter on the selected machine, for example
 `~/.local/share/bb-usage/adapters/myagent/adapter.mjs`. Keep its native log path
 configuration alongside it or in the script. Never put it in the plugin's
 installation/cache, a temporary directory, or a project worktree that may be
-deleted. Resolve `~` to an absolute path for the CLI. Write remote files using
-BB's host file tools; local shell/filesystem operations affect only this thread's
-machine. The adapter executes as the selected machine's user.
+deleted. Resolve `~` to an absolute path for the CLI. Write and read remote files with:
+
+```sh
+bb file write /absolute/path/adapter.mjs --host HOST_ID --stdin --create-parents < adapter.mjs
+bb file read /absolute/path/adapter.mjs --host HOST_ID
+```
+
+The input file is local to this thread; the destination is on the selected
+machine. The adapter executes as that machine's user.
+
+When changing a registered adapter, stage its code and companion configuration
+at a **different persistent path**. Test that candidate, then run `source add`
+with the original source ID and the candidate path. Do not overwrite the live
+adapter or its configuration: scheduled scans would use unvalidated code, and
+a failed update cannot undo a file overwrite.
 
 ## Test, register, and verify
 
@@ -89,7 +101,7 @@ changes to the coding agent's configuration.
 with the same ID and machine to change the name/path or re-enable it. Failed
 updates retain the working registration and history. `sync` imports again;
 verify the dashboard's totals do not increase for unchanged native data. Use
-the agent and machine filters in **Usage** and check the correct date range.
+the machine and date controls in **Usage**, then check the agent chart or breakdown.
 The command's record count describes this scan, not new records added.
 
 Report the source name, machine, imported history range, last sync status, and

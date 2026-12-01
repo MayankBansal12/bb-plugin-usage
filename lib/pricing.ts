@@ -56,7 +56,7 @@ export function pricingVersion() {
 
 export function normalizeProviderId(providerId: string) {
   const normalized = providerId.trim().toLowerCase().replace(/_/g, "-");
-  return providerAliases[normalized] ?? (normalized || "unknown");
+  return Object.hasOwn(providerAliases, normalized) ? providerAliases[normalized]! : (normalized || "unknown");
 }
 
 function normalizedModelIds(providerId: string, model: string) {
@@ -162,19 +162,22 @@ function uniqueCatalogMatch(modelIds: string[]): PricingResult | null {
 
 export function resolvePricing(rawProviderId: string, model: string): PricingResult {
   const modelProviderId = normalizeProviderId(rawProviderId);
-  const provider = activeProviders()[modelProviderId];
+  const providers = activeProviders();
+  const provider = Object.hasOwn(providers, modelProviderId) ? providers[modelProviderId] : undefined;
   if (provider) {
     const match = matchWithinProvider(modelProviderId, provider, model);
     if (match) return match;
   }
 
-  const builtin = builtinPrices[modelProviderId]?.models[model.trim().toLowerCase()];
+  const pinned = Object.hasOwn(builtinPrices, modelProviderId) ? builtinPrices[modelProviderId] : undefined;
+  const modelId = model.trim().toLowerCase();
+  const builtin = pinned && Object.hasOwn(pinned.models, modelId) ? pinned.models[modelId] : undefined;
   if (builtin) {
-    return { modelProviderId, modelProviderName: providerName(modelProviderId, provider) || builtinPrices[modelProviderId]!.name!, price: builtin, status: "models-dev-exact" };
+    return { modelProviderId, modelProviderName: providerName(modelProviderId, provider) || pinned!.name!, price: builtin, status: "models-dev-exact" };
   }
 
   // Explicit providers must never inherit a different vendor's rates.
-  if (provider || builtinPrices[modelProviderId]) {
+  if (provider || pinned) {
     return { modelProviderId, modelProviderName: providerName(modelProviderId, provider), price: null, status: "unknown" };
   }
 

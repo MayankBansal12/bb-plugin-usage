@@ -1055,20 +1055,21 @@ export default async function plugin(bb: BbPluginApi) {
   bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
+    since: () => historyStartDay(),
     writeRecords(source, records) {
       const id = customSourceKey(source);
       upsertSourceEvents(db, { id, rootReference: opaqueId(source.adapter), sha256: "custom-v1", generation: "custom-v1" },
         { id: source.machineId, name: source.machineName }, customAgentId(source), records, true);
-      // A display-name edit also applies to retained events absent from the scan.
-      db.prepare(`UPDATE usage_events SET provider_name=? WHERE event_key IN
-        (SELECT event_key FROM usage_event_sources WHERE source_id=?)`).run(source.name, id);
+      const { total } = db.prepare(`SELECT COALESCE(SUM(e.processed_tokens),0) total FROM usage_events e
+        JOIN usage_event_sources es ON es.event_key=e.event_key WHERE es.source_id=?`).get(id) as { total: number };
+      if (!Number.isSafeInteger(total)) throw new Error("Retained custom usage exceeds the safe integer range. Check the adapter's token accounting.");
     },
     setState(source, status, error, successful) {
       const count = countForMachine(db, source.machineId, customAgentId(source));
-      upsertState(db, source.machineId, customAgentId(source), status === "no-data" && count > 0 ? "ready" : status, count, error, successful);
+      upsertState(db, source.machineId, customAgentId(source), successful ? (count > 0 ? "ready" : "no-data") : status, count, error, successful);
     },
   });
-  bb.cli.register(customSourcesCli(bb, customSources));
+  bb.cli.register(customSourcesCli(customSources));
   const syncCoordinator = createSyncCoordinator({
     completedAt: readLastCompletedSyncAt(db),
     persistCompletedAt(completedAt) {

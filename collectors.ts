@@ -1,3 +1,5 @@
+import { projectName } from "./lib/project-name";
+export { projectName } from "./lib/project-name";
 import { normalizeProviderId, resolvePricing, type PricingStatus } from "./lib/pricing";
 
 // `codex-<name>` ids are emitted for extra Codex accounts whose CODEX_HOME
@@ -89,12 +91,6 @@ function localDayOf(value: string): string {
 
 // Only the working directory's final segment is recorded, so usage can be
 // grouped by project without storing the machine's directory layout.
-export function projectName(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) return "Unknown";
-  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
-  const segment = normalized.slice(normalized.lastIndexOf("/") + 1).trim();
-  return segment ? segment.slice(0, 80) : "Unknown";
-}
 
 function isoTimestamp(value: unknown): string | null {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -127,7 +123,9 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
   const writes = count(input.cacheWriteTokens);
   const output = count(input.outputTokens);
   const logged = finite(input.loggedCostUsd);
-  const positiveLogged = logged !== null && (logged > 0 || input.agentId.startsWith("custom-")) ? logged : null;
+  const custom = input.agentId.startsWith("custom-");
+  const money = (value: number) => custom ? value : Number(value.toFixed(6));
+  const positiveLogged = logged !== null && (logged > 0 || custom) ? logged : null;
   const loggedOnly = input.costMode === "logged-only";
   const recordedOnly = loggedOnly || (input.costMode === "logged-or-estimate" && positiveLogged !== null);
   const estimated = !recordedOnly && pricing.price
@@ -149,10 +147,10 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
     machineName: context.machineName,
     model: input.model,
     project: text(input.project, "Unknown"),
-    costUsd: Number((estimated ?? effectiveLogged ?? 0).toFixed(6)),
-    loggedCostUsd: effectiveLogged === null ? null : Number(Math.max(0, effectiveLogged).toFixed(6)),
+    costUsd: money(estimated ?? effectiveLogged ?? 0),
+    loggedCostUsd: effectiveLogged === null ? null : money(Math.max(0, effectiveLogged)),
     pricingStatus: estimated !== null ? pricing.status : effectiveLogged !== null ? "logged" : "unknown",
-    cacheSavingsUsd: pricing.price ? Number(((cached * Math.max(0, pricing.price.input - pricing.price.cached)) / 1_000_000).toFixed(6)) : 0,
+    cacheSavingsUsd: pricing.price ? money((cached * Math.max(0, pricing.price.input - pricing.price.cached)) / 1_000_000) : 0,
     processedTokens: uncached + cached + writes + output,
     cachedInputTokens: cached,
     cacheWriteTokens: writes,
