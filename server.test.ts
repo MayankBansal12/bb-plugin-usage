@@ -10,7 +10,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
 
-vi.mock("@get-bb/plugin-sdk", () => ({
+vi.mock("@get-bb/plugin-sdk", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@get-bb/plugin-sdk")>(),
   defineRpcContract: <T>(contract: T) => contract,
 }));
 
@@ -173,6 +174,7 @@ describe("Freebuff retirement upgrade", () => {
     const activeStates = () => db.prepare("SELECT * FROM usage_sync_state WHERE provider_id <> 'freebuff' ORDER BY machine_id, provider_id").all();
     const bb = {
       settings: { define: vi.fn() },
+      cli: { register: vi.fn() },
       storage: {
         database: () => db,
         migrate: (_db: unknown, statements: string[]) => {
@@ -247,6 +249,7 @@ describe("sync RPC", () => {
     const db = { prepare: vi.fn(() => ({ get: vi.fn() })) };
     const bb = {
       settings: { define: vi.fn() },
+      cli: { register: vi.fn() },
       storage: { database: vi.fn(() => db), migrate: vi.fn() },
       rpc: {
         register: vi.fn((_contract: unknown, registered: unknown) => {
@@ -279,6 +282,7 @@ describe("sync RPC", () => {
 
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); }),
@@ -354,6 +358,7 @@ describe("sync RPC", () => {
 
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); }),
@@ -450,6 +455,7 @@ describe("sync RPC", () => {
 
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); }),
@@ -1329,6 +1335,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
     let handlers: { sync: () => unknown } | undefined;
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); }),
@@ -1671,6 +1678,7 @@ describe("Account Pooler limits RPC integration", () => {
     const hosts = vi.fn().mockResolvedValue([]);
     const bb = {
       settings: { define: vi.fn() },
+      cli: { register: vi.fn() },
       storage: {
         database: () => db,
         migrate: (_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); },
@@ -1750,6 +1758,7 @@ describe("provider limits after a reset", () => {
     });
     const bb = {
       settings: { define: vi.fn() },
+      cli: { register: vi.fn() },
       storage: {
         database: () => db,
         migrate: (_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); },
@@ -1868,6 +1877,7 @@ describe("retained usage through the real sync path", () => {
     let handlers: { sync: () => unknown; dashboard: () => Promise<{ sync: { running: boolean } }> } | undefined;
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ codexHomes: state.codexHomes ?? "", piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => { for (const statement of statements) db.exec(statement); }),

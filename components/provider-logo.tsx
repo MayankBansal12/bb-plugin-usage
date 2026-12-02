@@ -1,6 +1,10 @@
 import * as React from "react";
 
 import { cn } from "../lib/utils";
+import { isAgentLogoUrl } from "../lib/agent-logo";
+
+// One dashboard catalog supplies branding to charts and breakdowns alike.
+export const ProviderLogoCatalog = React.createContext<ReadonlyArray<{ id: string; name: string; logoUrl?: string }>>([]);
 
 // Chart/series accent colors (distinct hues per brand for chart strokes).
 export const BRAND_COLORS: Record<string, string> = {
@@ -320,9 +324,22 @@ function specFor(id: string | null | undefined): LogoSpec | null {
   // Per-account agent ids (e.g. codex-saiens for a ~/.codex-profiles account)
   // fall back to their base brand by trimming trailing dash segments.
   for (let candidate = key; candidate; candidate = candidate.slice(0, candidate.lastIndexOf("-"))) {
-    const spec = LOGOS[candidate] ?? LOGOS[LOGO_ALIASES[candidate] ?? ""];
+    const spec = Object.hasOwn(LOGOS, candidate) ? LOGOS[candidate]
+      : Object.hasOwn(LOGO_ALIASES, candidate) ? LOGOS[LOGO_ALIASES[candidate]] : null;
     if (spec) return spec;
     if (!candidate.includes("-")) break;
+  }
+  return null;
+}
+
+function customSpecFor(id: string, name: string): LogoSpec | null {
+  // Exact normalized matches only: "Cursor" is a brand; "Cursor Clone" is not.
+  // Do not infer the coding agent's logo from the model provider it uses.
+  for (const value of [id.slice("custom-".length), name]) {
+    const key = value.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const match = [...Object.keys(LOGOS), ...Object.keys(LOGO_ALIASES)]
+      .find(candidate => candidate.replace(/[^a-z0-9]/g, "") === key);
+    if (match) return specFor(match);
   }
   return null;
 }
@@ -337,6 +354,7 @@ export type ProviderLogoSize = keyof typeof LOGO_SIZES;
 
 export function ProviderLogo({
   id,
+  name,
   size = "md",
   className,
 }: {
@@ -345,9 +363,26 @@ export function ProviderLogo({
   size?: ProviderLogoSize;
   className?: string;
 }) {
-  const spec = specFor(id);
-  if (!spec) return null;
+  const catalog = React.useContext(ProviderLogoCatalog);
+  const [failedUrl, setFailedUrl] = React.useState<string | null>(null);
+  const custom = Boolean(id?.startsWith("custom-"));
+  const metadata = custom ? catalog.find(agent => agent.id === id) : undefined;
+  const label = metadata?.name ?? name ?? id?.slice("custom-".length) ?? "?";
+  const url = metadata?.logoUrl;
+  const spec = custom ? customSpecFor(id!, label) : specFor(id);
   const logoSize = LOGO_SIZES[size];
+  if (url && isAgentLogoUrl(url) && url !== failedUrl) {
+    return <img src={url} alt="" aria-hidden="true" width={logoSize.pixels} height={logoSize.pixels}
+      referrerPolicy="no-referrer" loading="lazy" decoding="async"
+      onError={() => setFailedUrl(url)}
+      className={cn("shrink-0 select-none object-contain", logoSize.className, className)} />;
+  }
+  if (!spec) {
+    if (!custom) return null;
+    const initial = Array.from(label.trim())[0]?.toUpperCase() ?? "?";
+    return <span aria-hidden="true" style={{ fontSize: logoSize.pixels * 0.6 }}
+      className={cn("inline-flex shrink-0 select-none items-center justify-center rounded bg-muted font-semibold leading-none text-muted-foreground", logoSize.className, className)}>{initial}</span>;
+  }
   return (
     <svg
       viewBox={spec.viewBox ?? "0 0 24 24"}

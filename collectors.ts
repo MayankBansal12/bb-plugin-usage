@@ -1,9 +1,11 @@
+import { projectName } from "./lib/project-name";
+export { projectName } from "./lib/project-name";
 import { normalizeProviderId, resolvePricing, type PricingStatus } from "./lib/pricing";
 
 // `codex-<name>` ids are emitted for extra Codex accounts whose CODEX_HOME
 // lives under ~/.codex-profiles/<name>, so each account stays a distinct agent
 // in grouping and filters instead of merging into "codex".
-export type AgentId = "codex" | "claude" | "copilot" | "dsh" | "devin" | "fx" | "grok" | "kilocode" | "opencode" | "pi" | "prime" | "antigravity" | "thaura" | `codex-${string}`;
+export type AgentId = "codex" | "claude" | "copilot" | "dsh" | "devin" | "fx" | "grok" | "kilocode" | "opencode" | "pi" | "prime" | "antigravity" | "thaura" | `codex-${string}` | `custom-${string}`;
 
 export type UsageRecord = {
   eventKey: string;
@@ -87,15 +89,6 @@ function localDayOf(value: string): string {
     : `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
 }
 
-// Only the working directory's final segment is recorded, so usage can be
-// grouped by project without storing the machine's directory layout.
-export function projectName(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) return "Unknown";
-  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
-  const segment = normalized.slice(normalized.lastIndexOf("/") + 1).trim();
-  return segment ? segment.slice(0, 80) : "Unknown";
-}
-
 function isoTimestamp(value: unknown): string | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     const parsed = new Date(value);
@@ -120,14 +113,16 @@ function lines(content: string) {
   return parsed;
 }
 
-function usageRecord(input: UsageInput, context: ParseContext): UsageRecord {
+export function usageRecord(input: UsageInput, context: ParseContext): UsageRecord {
   const pricing = resolvePricing(input.modelProviderId, input.model);
   const uncached = count(input.uncachedInputTokens);
   const cached = count(input.cachedInputTokens);
   const writes = count(input.cacheWriteTokens);
   const output = count(input.outputTokens);
   const logged = finite(input.loggedCostUsd);
-  const positiveLogged = logged !== null && logged > 0 ? logged : null;
+  const custom = input.agentId.startsWith("custom-");
+  const money = (value: number) => custom ? value : Number(value.toFixed(6));
+  const positiveLogged = logged !== null && (logged > 0 || custom) ? logged : null;
   const loggedOnly = input.costMode === "logged-only";
   const recordedOnly = loggedOnly || (input.costMode === "logged-or-estimate" && positiveLogged !== null);
   const estimated = !recordedOnly && pricing.price
@@ -149,10 +144,10 @@ function usageRecord(input: UsageInput, context: ParseContext): UsageRecord {
     machineName: context.machineName,
     model: input.model,
     project: text(input.project, "Unknown"),
-    costUsd: Number((estimated ?? effectiveLogged ?? 0).toFixed(6)),
-    loggedCostUsd: effectiveLogged === null ? null : Number(Math.max(0, effectiveLogged).toFixed(6)),
+    costUsd: money(estimated ?? effectiveLogged ?? 0),
+    loggedCostUsd: effectiveLogged === null ? null : money(Math.max(0, effectiveLogged)),
     pricingStatus: estimated !== null ? pricing.status : effectiveLogged !== null ? "logged" : "unknown",
-    cacheSavingsUsd: pricing.price ? Number(((cached * Math.max(0, pricing.price.input - pricing.price.cached)) / 1_000_000).toFixed(6)) : 0,
+    cacheSavingsUsd: pricing.price ? money((cached * Math.max(0, pricing.price.input - pricing.price.cached)) / 1_000_000) : 0,
     processedTokens: uncached + cached + writes + output,
     cachedInputTokens: cached,
     cacheWriteTokens: writes,
@@ -165,7 +160,7 @@ export function repriceUsageRecord(record: UsageRecord): UsageRecord {
   return usageRecord({
     ...record,
     costMode: record.agentId === "fx" ? "logged-only"
-      : ["kilocode", "opencode", "pi", "prime", "thaura"].includes(record.agentId) ? "logged-or-estimate"
+      : record.agentId.startsWith("custom-") || ["kilocode", "opencode", "pi", "prime", "thaura"].includes(record.agentId) ? "logged-or-estimate"
       : "estimate-or-logged",
   }, record);
 }

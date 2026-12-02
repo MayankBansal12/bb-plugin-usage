@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,13 +13,38 @@ import { gunzipSync } from "node:zlib";
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "@bb/plugin-sdk" || specifier === "@get-bb/plugin-sdk") {
-      return { shortCircuit: true, url: "data:text/javascript,export const defineRpcContract = value => value;" };
+      return { shortCircuit: true, url: "data:text/javascript,export const defineRpcContract = value => value; export const defineCli = value => value; export const cliCommand = value => value;" };
     }
     return nextResolve(specifier, context);
   },
 });
 const { jsonAgentCommand, devinCommand, kilocodeCommand, syncGrokLimits, loadCodexResetCredits } = await import("../dist/server.js");
 hooks.deregister();
+
+test("production host bundle runs the shipped custom adapter example", async (t) => {
+  const { default: host } = await import("../dist/host.js");
+  const home = temporaryHome(t);
+  const adapter = join(home, "adapter.mjs");
+  writeFileSync(adapter, readFileSync(new URL("../skills/usage-custom-source/assets/adapter.mjs", import.meta.url)));
+  writeFileSync(join(home, "native-usage.jsonl"), JSON.stringify({
+    sessionId: "s1", requestId: "r1", timestamp: "2026-11-08T12:00:00+05:30",
+    provider: "example", model: "test", inputTokens: 100, cachedTokens: 40, outputTokens: 20, costUsd: 0,
+  }) + "\n");
+  const result = await host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(result.adapter, adapter);
+  assert.deepEqual(result.events[0], {
+    version: 1, id: '["s1","r1"]', timestamp: "2026-11-08T12:00:00+05:30", modelProviderId: "example", model: "test",
+    uncachedInputTokens: 60, cachedInputTokens: 40, cacheWriteTokens: 0, outputTokens: 20, costUsd: 0,
+  });
+  const row = { ...result.events[0], project: "/private/work/project" };
+  writeFileSync(adapter, `console.log(${JSON.stringify(JSON.stringify(row))});`);
+  const normalized = await host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) });
+  assert.equal(normalized.events[0].project, "project");
+  assert.doesNotMatch(JSON.stringify(normalized), /private/);
+  writeFileSync(adapter, `console.log(${JSON.stringify(JSON.stringify({ ...row, message: "private transcript" }))});`);
+  await assert.rejects(host.handlers.custom({ adapter, since: "2026-01-01" }, { signal: AbortSignal.timeout(5000) }),
+    error => /invalid usage fields/.test(error.message) && !/private/.test(error.message));
+});
 
 function temporaryHome(t) {
   const home = mkdtempSync(join(tmpdir(), "bb-usage-built-"));

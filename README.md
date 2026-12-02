@@ -22,6 +22,24 @@ Track coding-agent token usage and estimated API cost across every machine enrol
 
 ## Supported data sources
 
+### Custom coding agents
+
+Track any other coding agent from the plugin's settings: under **Custom coding
+agents**, enter its name and (optionally) where it stores usage data, pick the
+machines, and choose **Add with bb**. A chat opens with the request filled in.
+bb then follows the bundled [usage-custom-source skill](skills/usage-custom-source/SKILL.md):
+it reads the agent's usage data, writes a small adapter on each machine, tests
+it, and adds it, using a built-in logo or the official one it finds. The agent
+then shows up in the dashboard and syncs every 15 minutes. Any bb chat works
+too: “Use the usage-custom-source skill to add Goose to Usage.”
+
+Adapters print usage numbers only (see the [adapter contract](skills/usage-custom-source/references/adapter-contract.md)).
+Re-syncing replaces matching record IDs without double counting, and a failed update or disable keeps history.
+The `bb usage source` commands (`test`, `add`, `sync`, `list`, `disable`) manage
+sources directly.
+
+### Built-in sources
+
 - Codex: `rollout-*.jsonl` files recursively under both `sessions/` and `archived_sessions/` in `~/.codex` and each `~/.codex-profiles/<name>` home; each profile reports as its own agent, `Codex (<name>)`. Additional homes can be configured in plugin settings. A call logged twice in a row is counted once. Forks saved in Codex's older copied-history format replay their ancestors' history; that copy is skipped and counted in the original session's rollout, so it is missing if that rollout was deleted.
 - Claude Code: `~/.claude/projects/**/*.jsonl`
 - DeepSeek Harness: `~/.dsh/sessions/*/*/session.v3.jsonl.zstd` (Zstandard-compressed JSONL; requires Node.js 22.15+ on the machine)

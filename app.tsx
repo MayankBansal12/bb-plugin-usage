@@ -11,7 +11,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { ToggleGroup } from "@/components/ui/toggle-group";
 import { useMediaQuery } from "@/components/ui/hooks/use-media-query";
 import { ProviderLimitsSkeleton, UsageDashboardSkeleton } from "@/components/usage-dashboard-skeleton";
-import { ProviderLogo, BRAND_COLORS, modelLogoId } from "@/components/provider-logo";
+import { ProviderLogo, ProviderLogoCatalog, BRAND_COLORS, modelLogoId } from "@/components/provider-logo";
+import { CustomAgentsSettings } from "@/components/custom-agents-settings";
 import { paginateItems } from "@/lib/pagination";
 import { compareUsage, nextUsageSort, type MetricMode, type UsageSort } from "@/lib/usage-sort";
 import type { UsageSyncSnapshot } from "@/lib/sync-coordinator";
@@ -104,7 +105,7 @@ type DashboardData = {
   lastSyncedAt: string | null;
   pricingVersion: string;
   machines: Array<{ id: string; name: string; status?: string }>;
-  agents: Array<{ id: string; name: string; status?: string }>;
+  agents: Array<{ id: string; name: string; status?: string; logoUrl?: string }>;
   modelProviders: Array<{ id: string; name: string; status?: string }>;
   records: UsageRecord[];
   sources: Array<{
@@ -1446,6 +1447,7 @@ function UsageDashboard() {
   ];
 
   return (
+    <ProviderLogoCatalog.Provider value={data.agents}>
     <div className="h-full overflow-y-auto bg-background">
       <main
         ref={mainRef}
@@ -1798,6 +1800,7 @@ function UsageDashboard() {
         </footer>
       </main>
     </div>
+    </ProviderLogoCatalog.Provider>
   );
 }
 
@@ -1809,5 +1812,11 @@ export default definePluginApp((app) => {
     path: "usage",
     component: UsageDashboard,
     headerContent: UsageHeaderControls,
+  });
+  app.slots.settingsSection({
+    id: "custom-agents",
+    title: "Custom coding agents",
+    description: "Track tokens and cost for any other coding agent. bb sets it up for you.",
+    component: CustomAgentsSettings,
   });
 });
