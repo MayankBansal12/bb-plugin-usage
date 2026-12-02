@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import { definePluginApp, experimental_useSidebarNavigation, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import * as pluginApp from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { Button } from "@/components/ui/button";
@@ -28,6 +29,14 @@ type BreakdownMode = "model" | "project" | "day";
 type DimensionMode = "agent" | "provider";
 
 const BREAKDOWN_PAGE_SIZE = 10;
+
+// Sidebar navigation exists from bb 0.47. Older hosts have no pool shortcut,
+// but the dashboard still loads.
+type SidebarNavigation = Pick<ReturnType<typeof pluginApp.experimental_useSidebarNavigation>, "items" | "actions">;
+const noSidebarNavigation: SidebarNavigation = { items: [], actions: { activate: () => undefined } } as unknown as SidebarNavigation;
+const useSidebarNavigation: () => SidebarNavigation =
+  (pluginApp as Partial<typeof pluginApp>).experimental_useSidebarNavigation ?? (() => noSidebarNavigation);
+
 const SHOW_USAGE_LIMITS_STORAGE_KEY = "bb-plugin-usage:show-usage-limits";
 
 type UsageToolbarState = {
@@ -878,7 +887,7 @@ function UsageResponsiveControls() {
 function UsageDashboard() {
   const rpc = useRpc<typeof rpcContract>();
   const realtimeState = useRealtimeConnectionState();
-  const navigation = experimental_useSidebarNavigation();
+  const navigation = useSidebarNavigation();
   const poolPanel = navigation.items.find((item) => item.pluginId === "account-pool" && !item.isDisabled && !item.isLoading);
   const [quotaHistory, setQuotaHistory] = useState<QuotaHistory>({});
   const hasConnected = useRef(false);
