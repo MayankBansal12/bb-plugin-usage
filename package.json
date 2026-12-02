@@ -1,5 +1,5 @@
 {
-  "name": "bb-plugin-usage",
+  "name": "bb-plugin-usage-pr-99",
   "version": "0.6.0",
   "type": "module",
   "scripts": {
@@ -16,7 +16,7 @@
     "bbPluginSdk": "^0.6.85"
   },
   "bb": {
-    "name": "Usage",
+    "name": "Usage (PR 99)",
     "description": "Coding-agent token usage and estimated API cost across enrolled machines.",
     "branding": {
       "icon": "ChartColumn"
