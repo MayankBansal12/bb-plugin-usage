@@ -6,6 +6,7 @@ import { Checkbox } from "./ui/checkbox";
 import { Icon } from "./ui/icon";
 import { Input } from "./ui/input";
 import { ProviderLogo, ProviderLogoCatalog } from "./provider-logo";
+import { customAgentLogos } from "../lib/agent-logo";
 import { addCustomAgentPrompt, fixCustomAgentPrompt } from "../lib/custom-agent-prompt";
 
 type Machine = { id: string; name: string; status?: string };
@@ -17,10 +18,10 @@ type CustomAgent = { id: string; name: string; logoUrl?: string; sources: Custom
 
 const STATUS_DOT: Record<string, string> = {
   ready: "bg-emerald-500", "no-data": "bg-muted-foreground/50", offline: "bg-amber-500",
-  unavailable: "bg-destructive", paused: "bg-muted-foreground/30",
+  unavailable: "bg-destructive", removed: "bg-muted-foreground/50", paused: "bg-muted-foreground/30",
 };
 const STATUS_TEXT: Record<string, string> = {
-  ready: "Tracking", "no-data": "Waiting for usage", offline: "Machine offline", unavailable: "Sync failed", paused: "Paused",
+  ready: "Tracking", "no-data": "Waiting for usage", offline: "Machine offline", unavailable: "Sync failed", removed: "Machine removed", paused: "Paused",
 };
 const sourceStatus = (source: CustomSource) => source.enabled ? source.status ?? "no-data" : "paused";
 const connected = (machine: Machine) => machine.status === "connected";
@@ -34,10 +35,8 @@ export function groupCustomAgents(sources: CustomSource[]): CustomAgent[] {
     agent.sources.push(source);
     agents.set(source.id, agent);
   }
-  for (const agent of agents.values()) {
-    agent.logoUrl = [...agent.sources].sort((a, b) => a.machineId < b.machineId ? -1 : a.machineId > b.machineId ? 1 : 0)
-      .find(source => source.logoUrl)?.logoUrl;
-  }
+  const logos = customAgentLogos(sources);
+  for (const agent of agents.values()) agent.logoUrl = logos.get(`custom-${agent.id}`);
   return [...agents.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -79,7 +78,7 @@ export function CustomAgentsSettings() {
     setSelected(next);
   };
   const targets = machines.filter(machine => connected(machine) && chosen.has(machine.id));
-  const canAdd = name.trim().length > 0 && targets.length > 0;
+  const canAdd = !loadError && name.trim().length > 0 && targets.length > 0;
 
   const openChat = (initialPrompt: string) => navigate.toCompose({ initialPrompt, focusPrompt: true, experimental_replacePrompt: true });
   const agents = useMemo(() => groupCustomAgents(sources ?? []), [sources]);
@@ -134,34 +133,37 @@ export function CustomAgentsSettings() {
 
       {loadError ? (
         <p className="flex items-center gap-1.5 text-xs text-destructive">
-          <Icon name="AlertCircle" className="size-3.5" aria-hidden="true" />{loadError}
+          <Icon name="AlertCircle" className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 break-words">{loadError}</span>
+          <Button size="sm" variant="outline" onClick={() => { void load(); }}>Retry</Button>
         </p>
       ) : agents.length > 0 ? (
         <ProviderLogoCatalog.Provider value={logoCatalog}>
           <ul className="flex flex-col divide-y divide-border/70 border-t border-border/70">
             {agents.map(agent => {
-              const failed = agent.sources.filter(source => sourceStatus(source) === "unavailable");
+              const failed = agent.sources.filter(source => sourceStatus(source) === "unavailable" && machines.some(machine => machine.id === source.machineId && connected(machine)));
               const records = agent.sources.reduce((sum, source) => sum + (source.recordCount ?? 0), 0);
               return (
                 <li key={agent.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2.5">
                   <ProviderLogo id={`custom-${agent.id}`} name={agent.name} />
-                  <span className="font-medium">{agent.name}</span>
+                  <span className="min-w-0 break-words font-medium">{agent.name}</span>
                   <span className="text-xs text-muted-foreground">{records.toLocaleString()} records</span>
-                  <span className="flex flex-1 flex-wrap justify-end gap-x-3 gap-y-1">
+                  <span className="order-last flex basis-full flex-wrap gap-x-3 gap-y-1 pl-7 sm:order-none sm:flex-1 sm:basis-auto sm:justify-end sm:pl-0">
                     {agent.sources.map(source => {
-                      const status = sourceStatus(source);
+                      const machine = machines.find(machine => machine.id === source.machineId);
+                      const status = !source.enabled ? "paused" : !machine ? "removed"
+                        : !connected(machine) ? "offline" : sourceStatus(source);
                       return (
-                        <span key={source.machineId} className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                          title={status === "unavailable" && source.error ? source.error : STATUS_TEXT[status]}>
-                          <span className={`size-1.5 rounded-full ${STATUS_DOT[status] ?? STATUS_DOT["no-data"]}`} aria-hidden="true" />
-                          {source.machineName}
-                          <span className="sr-only">: {STATUS_TEXT[status] ?? status}</span>
+                        <span key={source.machineId} className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+                          title={source.error || STATUS_TEXT[status]}>
+                          <span className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT[status] ?? STATUS_DOT["no-data"]}`} aria-hidden="true" />
+                          <span className="min-w-0 break-words">{source.machineName} · {STATUS_TEXT[status] ?? status}</span>
                         </span>
                       );
                     })}
                   </span>
                   {failed.length > 0 ? (
-                    <Button size="sm" variant="outline" onClick={() => openChat(fixCustomAgentPrompt({
+                    <Button size="sm" variant="outline" className="ml-auto sm:ml-0" onClick={() => openChat(fixCustomAgentPrompt({
                       id: agent.id, name: agent.name, error: failed[0].error,
                       machines: failed.map(source => ({ id: source.machineId, name: source.machineName })),
                     }))}>Fix with bb</Button>

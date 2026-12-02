@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-usage",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "build": "npm run generate:collectors && bb plugin build",
@@ -13,7 +13,7 @@
   },
   "engines": {
     "bb": ">=0.36",
-    "bbPluginSdk": "^0.6.214"
+    "bbPluginSdk": "^0.6.85"
   },
   "bb": {
     "name": "Usage",

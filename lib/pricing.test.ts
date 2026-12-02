@@ -126,3 +126,24 @@ describe("proxy provider fallback", () => {
     expect(priceFor("cliproxy", "swe-2-max")).toBeNull();
   });
 });
+
+
+it("reuses known and unknown lookups and invalidates them when the catalog changes", () => {
+  let reads = 0;
+  const models = { small: { id: "small", get cost() { reads++; return { input: 1, output: 2 }; } } };
+  setPricingCatalog({ openai: { models } }, "cached");
+  const known = resolvePricing("openai", "small");
+  const unknown = resolvePricing("local", "unlisted");
+  const before = reads;
+  for (let i = 0; i < 100; i++) {
+    expect(resolvePricing("openai", "small")).toEqual(known);
+    expect(resolvePricing("local", "unlisted")).toEqual(unknown);
+  }
+  expect(reads).toBe(before);
+  setPricingCatalog({ openai: catalogProvider({ small: { input: 3, output: 4 } }),
+    local: catalogProvider({ unlisted: { input: 5, output: 6 } }) }, "updated");
+  expect(priceFor("openai", "small")?.input).toBe(3);
+  expect(priceFor("local", "unlisted")?.input).toBe(5);
+  resetPricingCatalog();
+  expect(priceFor("local", "unlisted")).toBeNull();
+});

@@ -121,6 +121,8 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
   const output = count(input.outputTokens);
   const logged = finite(input.loggedCostUsd);
   const custom = input.agentId.startsWith("custom-");
+  // Keep the reported gateway for future pricing of decorated model names.
+  const modelProviderId = custom ? normalizeProviderId(input.modelProviderId) : pricing.modelProviderId;
   const money = (value: number) => custom ? value : Number(value.toFixed(6));
   const positiveLogged = logged !== null && (logged > 0 || custom) ? logged : null;
   const loggedOnly = input.costMode === "logged-only";
@@ -138,8 +140,8 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
     day: input.day ?? localDayOf(timestamp),
     agentId: input.agentId,
     agentName: input.agentName,
-    modelProviderId: pricing.modelProviderId,
-    modelProviderName: pricing.modelProviderName,
+    modelProviderId,
+    modelProviderName: modelProviderId === pricing.modelProviderId ? pricing.modelProviderName : modelProviderId,
     machineId: context.machineId,
     machineName: context.machineName,
     model: input.model,

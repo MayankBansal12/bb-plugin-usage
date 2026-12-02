@@ -14,14 +14,18 @@ type CatalogModel = { id: string; cost?: ModelCost };
 export type CatalogProvider = { id?: string; name?: string; models: Record<string, CatalogModel> };
 const catalog = providers as unknown as Record<string, CatalogProvider>;
 
+const pricingCache = new Map<string, PricingResult>();
+
 let activeCatalog: { revision: string; providers: Record<string, CatalogProvider> } | null = null;
 
 export function setPricingCatalog(providers: Record<string, CatalogProvider>, revision: string) {
   activeCatalog = { revision, providers };
+  pricingCache.clear();
 }
 
 export function resetPricingCatalog() {
   activeCatalog = null;
+  pricingCache.clear();
 }
 
 function activeProviders() {
@@ -161,6 +165,17 @@ function uniqueCatalogMatch(modelIds: string[]): PricingResult | null {
 }
 
 export function resolvePricing(rawProviderId: string, model: string): PricingResult {
+  const key = JSON.stringify([rawProviderId, model]);
+  const cached = pricingCache.get(key);
+  if (cached) return cached;
+  const result = lookupPricing(rawProviderId, model);
+  // Bound memory even when adapters report many distinct or unknown models.
+  if (pricingCache.size >= 1000) pricingCache.delete(pricingCache.keys().next().value!);
+  pricingCache.set(key, result);
+  return result;
+}
+
+function lookupPricing(rawProviderId: string, model: string): PricingResult {
   const modelProviderId = normalizeProviderId(rawProviderId);
   const providers = activeProviders();
   const provider = Object.hasOwn(providers, modelProviderId) ? providers[modelProviderId] : undefined;

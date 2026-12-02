@@ -39,6 +39,9 @@ scan and preserves the last successful data. Never advance a destructive cursor.
   Names, model fields, and IDs must be printable strings. Unknown fields are
   rejected so prompts/message bodies cannot accidentally enter storage.
 
+`test` previews all scanned records. `add` and `sync` report only records from
+that scan retained within the cutoff, not newly added records or all stored history.
+
 Identity is `(machine ID, source slug, record ID)`. Reruns replace matching
 records, including lower/zero counts or corrected timestamps. Absent records
 remain until a successful rescan prunes them by the retention cutoff. Paused
