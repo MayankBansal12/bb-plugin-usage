@@ -113,12 +113,16 @@ export function ProviderLimits({
   useEffect(() => setNow(Date.now()), [limits]);
   const compactFilters = contentWidth < 640;
   const providers = Array.from(new Map(limits.map((limit) => [limit.providerId, limit.providerName])));
-  const filtered = filterLimits(limits, filters, history, now, stale);
+  // Filters only help once there are more than two accounts to sort through.
+  // Below that, ignore any left over so no card stays hidden without a control to clear it.
+  const showFilters = limits.length > 2;
+  const activeFilters = showFilters ? filters : DEFAULT_LIMIT_FILTERS;
+  const filtered = filterLimits(limits, activeFilters, history, now, stale);
   const suggestion = suggestedLimit(filtered, history, now, stale);
   const alternative = suggestion && suggestedAlternative(suggestion, filtered, history, now);
   // Recommend an account only when there is a real choice between two.
   const recommendation = suggestion && alternative ? unusedWindowSummary(suggestion, now) : null;
-  const hasFilters = Object.keys(DEFAULT_LIMIT_FILTERS).some((key) => filters[key as keyof typeof filters] !== DEFAULT_LIMIT_FILTERS[key as keyof typeof filters]);
+  const hasFilters = Object.keys(DEFAULT_LIMIT_FILTERS).some((key) => activeFilters[key as keyof typeof filters] !== DEFAULT_LIMIT_FILTERS[key as keyof typeof filters]);
   const filterSelect = (key: "provider" | "source" | "status", label: string, options: string[][]) => (
     <Select value={filters[key]} onValueChange={(value) => setFilters((previous) => ({ ...previous, [key]: value }))}>
       <SelectTrigger aria-label={label} className={`h-8 min-w-0 gap-2 border-border/50 bg-muted/20 px-2.5 text-xs focus-visible:ring-2 focus-visible:ring-ring ${compactFilters ? "w-full" : "w-auto max-w-[180px]"} ${filters[key] !== "all" ? "border-foreground/20 bg-muted/60 text-foreground" : "text-muted-foreground"}`}>
@@ -131,7 +135,7 @@ export function ProviderLimits({
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
-  const filterControls = limits.length > 0 && <>
+  const filterControls = showFilters && <>
     {filterSelect("provider", "Filter provider", [["all", "All providers"], ...providers])}
     {filterSelect("source", "Filter account source", [["all", "All accounts"], ["pool", "Account Pooler"], ["machine", "Machine accounts"]])}
     {filterSelect("status", "Filter usage status", [["all", "Any status"], ["unused", "Good to use now"], ["available", "Has room"], ["low", "Running low"], ["attention", "Needs attention"]])}
