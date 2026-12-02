@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_LIMIT_FILTERS, filterLimits, limitHint, recordQuotaSamples, suggestedLimit, suggestedAlternative, type QuotaHistory } from "./limit-guidance";
+import { DEFAULT_LIMIT_FILTERS, filterLimits, limitHint, recordQuotaSamples, suggestedLimit, suggestedAlternative, unusedWindowSummary, type QuotaHistory } from "./limit-guidance";
 import { isLimitVisibleOnMachine, type UnifiedProviderLimit } from "./provider-limits";
 
 const now = Date.parse("2026-12-01T12:00:00Z");
@@ -17,12 +17,12 @@ function historyFor(limit: UnifiedProviderLimit, before: number, start = now - h
 
 describe("quota guidance", () => {
   it("interprets underused capacity and omits a helper when there is no actionable conclusion", () => {
-    expect(limitHint(account(), {}, now)).toMatchObject({ kind: "unused", text: "Weekly: 75% left. Use it before reset." });
+    expect(limitHint(account(), {}, now)).toEqual({ kind: "unused", title: "Good to use now", note: "75% left, resets in 16h" });
     expect(limitHint(account("a", 20, 72), {}, now)).toBeNull();
   });
   it("forecasts from increasing observations and names the limiting window", () => {
     const a = account("a", 60);
-    expect(limitHint(a, historyFor(a, 40), now)).toMatchObject({ kind: "low", text: "Weekly: may run out in ~2h at this pace, before reset." });
+    expect(limitHint(a, historyFor(a, 40), now)).toEqual({ kind: "low", title: "May run out before reset", note: "~2h left at this pace" });
   });
   it("requires 30 minutes, positive change, and recent samples", () => {
     const a = account("a", 60);
@@ -35,6 +35,15 @@ describe("quota guidance", () => {
     expect(limitHint(a, historyFor(a, 55), now)?.kind).toBe("steady");
     const more = { ...a, windows: [...a.windows, { label: "Monthly", usedPercent: 60, resetsAt: iso(now + 20 * hour) }] };
     expect(limitHint(more, historyFor(a, 55), now)).toBeNull();
+  });
+  it("names the window only when a card shows more than one", () => {
+    const a = account("a", 92);
+    a.windows.push({ label: "5 hours", usedPercent: 10, resetsAt: iso(now + hour) });
+    expect(limitHint(a, {}, now)).toEqual({ kind: "low", title: "Running low", note: "Weekly: 8% left, resets in 16h" });
+    const b = account("b", 30, 40);
+    b.windows.push({ label: "5 hours", usedPercent: 27, resetsAt: iso(now + 41 * 60_000) });
+    expect(limitHint(b, {}, now)).toEqual({ kind: "unused", title: "Good to use now", note: "5 hours: 73% left, resets in 41m" });
+    expect(unusedWindowSummary(b, now)).toBe("5 hours: 73% left, resets in 41m");
   });
   it("does not recommend an account whose other window is exhausted or running low", () => {
     for (const used of [80, 100]) {
@@ -64,7 +73,7 @@ describe("quota guidance", () => {
   });
   it("keeps reset-credit expiry distinct from quota reset", () => {
     const a = account("a", 25, 16, { resetCredits: { availableCount: 1, credits: [{ expiresAt: iso(now + 72 * hour) }] } });
-    expect(limitHint(a, {}, now)).toMatchObject({ kind: "reset", text: "1 reset if you hit a limit. Expires in 3d." });
+    expect(limitHint(a, {}, now)).toEqual({ kind: "reset", title: "Reset credit expires soon", note: "1 available, expires in 3d" });
     expect(limitHint(a, {}, now + 73 * hour)).toBeNull();
   });
   it("withholds useful-capacity advice from old successful snapshots", () => {
@@ -78,8 +87,8 @@ describe("quota guidance", () => {
     expect(limitHint(a, historyFor(a, 40), now)).toBeNull();
   });
   it("adds an action to low and exhausted allowances without repeating the reset date", () => {
-    expect(limitHint(account("low", 92), {}, now)?.text).toBe("Weekly: 8% left. Keep a backup handy.");
-    expect(limitHint(account("full", 100), {}, now)?.text).toBe("Weekly: maxed out. Switch accounts or wait for reset.");
+    expect(limitHint(account("low", 92), {}, now)).toEqual({ kind: "low", title: "Running low", note: "8% left, resets in 16h" });
+    expect(limitHint(account("full", 100), {}, now)).toEqual({ kind: "low", title: "Limit reached", note: "Resets in 16h" });
   });
   it("does not show filler for a middle-of-window reading or a missing reset time", () => {
     expect(limitHint(account("new", 60, 72), {}, now)).toBeNull();
@@ -89,7 +98,7 @@ describe("quota guidance", () => {
   });
   it("qualifies the next known expiry when several credits are reported", () => {
     const a = account("credits", 25, 16, { resetCredits: { availableCount: 2, credits: [{ expiresAt: iso(now + 48 * hour) }] } });
-    expect(limitHint(a, {}, now)?.text).toBe("2 resets if you hit a limit. Next known expiry in 2d.");
+    expect(limitHint(a, {}, now)).toEqual({ kind: "reset", title: "Reset credits expire soon", note: "2 available, next expires in 2d" });
   });
   it("compares with a later usable account, preferring the same provider", () => {
     const selected = account("first", 25, 2);
