@@ -120,6 +120,24 @@ const firstPartyProviders = [
 // from most to least specific.
 const proxyDecorationPatterns = [/-expires-on-.+$/, /-(?:low|medium|high|xhigh|max)$/];
 
+// Self-hosted and community builds wrap a catalog model id in variant tags on
+// either side: an org prefix (dealignai-qwen4-35b-a3b), a build suffix
+// (qwen4-35b-a3b-unbound), or a fine-tune name
+// (qwen4-35b-a3b-custom-qwen4-35b-abliterated). These resolve by trying every
+// contiguous dash-delimited sub-id of the candidate, from most to least
+// specific. Sub-ids shorter than two segments are never tried: a bare family
+// name ("qwen4", "gpt") is too generic to price safely.
+function variantModelIds(candidate: string) {
+  const segments = candidate.split("-");
+  const variants: string[] = [];
+  for (let width = segments.length - 1; width >= 2; width--) {
+    for (let start = 0; start + width <= segments.length; start++) {
+      variants.push(segments.slice(start, start + width).join("-"));
+    }
+  }
+  return variants;
+}
+
 function proxyModelIds(providerId: string, model: string) {
   const seen = new Set<string>();
   const modelIds: string[] = [];
@@ -132,6 +150,9 @@ function proxyModelIds(providerId: string, model: string) {
     for (const pattern of proxyDecorationPatterns) {
       const stripped = candidate.replace(pattern, "");
       if (stripped && stripped !== candidate) queue.push(stripped);
+    }
+    for (const variant of variantModelIds(candidate)) {
+      if (variant !== candidate) queue.push(variant);
     }
   }
   return modelIds;

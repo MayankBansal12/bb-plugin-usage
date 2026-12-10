@@ -58,7 +58,7 @@ const proxyFixture = {
   google: catalogProvider({ "gemini-3.8-flash": { input: 0.3, output: 2.5 } }, "Google"),
   deepseek: catalogProvider({ "deepseek-flash": { input: 0.14, output: 0.28 } }, "DeepSeek"),
   xai: catalogProvider({ "grok-4.6": { input: 3, output: 15 } }, "xAI"),
-  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 } }, "Alibaba"),
+  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 }, "qwen4-35b-a3b": { input: 2.4, output: 9.6 } }, "Alibaba"),
   "kimi-for-coding": catalogProvider({ k3: { input: 0.6, output: 2.5 } }, "Kimi for Coding"),
   "reseller-a": catalogProvider({ "exclusive-model": { input: 9, output: 9 }, "shared-model": { input: 9, output: 9 } }),
   "reseller-b": catalogProvider({ "shared-model": { input: 8, output: 8 } }),
@@ -93,6 +93,22 @@ describe("proxy provider fallback", () => {
     expect(resolvePricing("cliproxy", "k3-expires-on-2026-10-01")).toMatchObject({ modelProviderId: "kimi-for-coding", price: { input: 0.6 } });
     // -max is part of the real model name here, not an effort marker.
     expect(resolvePricing("cliproxy", "qwen3.8-max")).toMatchObject({ modelProviderId: "alibaba", price: { input: 2.4, output: 9.6 } });
+  });
+
+  it("standardises self-hosted and community model variants to the catalog model", () => {
+    setPricingCatalog(proxyFixture, "test");
+    // an org prefix, a build suffix, and a fine-tune name all reduce to the base id
+    expect(resolvePricing("local", "qwen4-35b-a3b-dealignai")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 } });
+    expect(resolvePricing("local", "dealignai-qwen4-35b-a3b")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias" });
+    expect(resolvePricing("local", "qwen4-35b-a3b-custom-qwen4-35b-abliterated")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias" });
+  });
+
+  it("keeps ambiguous and generic variants unpriced", () => {
+    setPricingCatalog(proxyFixture, "test");
+    // the base id matches several vendors, so the variant stays unknown
+    expect(resolvePricing("local", "shared-model-tuned")).toMatchObject({ modelProviderId: "local", price: null, status: "unknown" });
+    // a variant that would reduce to a bare family name is too generic to price
+    expect(resolvePricing("local", "k3-community-finetune")).toMatchObject({ modelProviderId: "local", price: null, status: "unknown" });
   });
 
   it("falls back to a globally unique match outside first-party vendors", () => {
