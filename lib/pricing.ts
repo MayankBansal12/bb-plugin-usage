@@ -138,6 +138,21 @@ function variantModelIds(candidate: string) {
   return variants;
 }
 
+// Gateway decoration tokens that must never be crossed when reducing a
+// reported id to a catalog sub-id within a known provider: effort tiers and
+// dated snapshots can be separately priced SKUs at the vendor itself.
+const gatewayDecorationTokens = /^(?:low|medium|high|xhigh|max|\d{8}|\d{4}-\d{2}-\d{2})$/;
+
+function dropsGatewayDecoration(model: string, variant: string) {
+  const modelSegments = model.split("-");
+  const width = variant.split("-").length;
+  for (let start = 0; start + width <= modelSegments.length; start++) {
+    if (modelSegments.slice(start, start + width).join("-") !== variant) continue;
+    const dropped = [...modelSegments.slice(0, start), ...modelSegments.slice(start + width)];
+    if (dropped.some((segment) => gatewayDecorationTokens.test(segment))) return true;
+  }
+  return false;
+}
 function proxyModelIds(providerId: string, model: string) {
   const seen = new Set<string>();
   const modelIds: string[] = [];
@@ -203,6 +218,22 @@ function lookupPricing(rawProviderId: string, model: string): PricingResult {
   if (provider) {
     const match = matchWithinProvider(modelProviderId, provider, model);
     if (match) return match;
+    // Local agents resolve the provider from the model family and report the
+    // decorated community id with it: an org prefix (dealignai-qwen4-35b-a3b),
+    // a build suffix (qwen4-35b-a3b-unbound), or a fine-tune tag
+    // (qwen4-35b-a3b-custom-qwen4-35b-abliterated). Pricing therefore
+    // re-resolves within an already-known provider, and the sub-id variants
+    // must be tried here too, not only on the catalog-less proxy path, or the
+    // alias is found but the price never attaches. A variant is skipped when
+    // reaching it crosses a gateway decoration token: within a first-party
+    // provider an effort or date suffix can be a separately priced SKU, so
+    // decoration-stripped ids stay exact-only.
+    for (const variant of variantModelIds(model)) {
+      if (dropsGatewayDecoration(model, variant)) continue;
+      const variantMatch = matchWithinProvider(modelProviderId, provider, variant);
+      // The provider is reported but the model id is inferred, hence alias.
+      if (variantMatch) return { ...variantMatch, status: "models-dev-alias" };
+    }
   }
 
   const pinned = Object.hasOwn(builtinPrices, modelProviderId) ? builtinPrices[modelProviderId] : undefined;

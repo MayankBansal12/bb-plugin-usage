@@ -111,6 +111,14 @@ describe("proxy provider fallback", () => {
     expect(resolvePricing("local", "k3-community-finetune")).toMatchObject({ modelProviderId: "local", price: null, status: "unknown" });
   });
 
+  it("prices a variant against a provider the scan already mapped", () => {
+    setPricingCatalog(proxyFixture, "test");
+    // production path: the scan resolves the model's provider first, then
+    // pricing re-resolves within that known provider using the decorated id
+    expect(resolvePricing("alibaba", "dealignai-qwen4-35b-a3b")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 } });
+    expect(resolvePricing("alibaba", "qwen4-35b-a3b-unbound")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias" });
+  });
+
   it("falls back to a globally unique match outside first-party vendors", () => {
     setPricingCatalog(proxyFixture, "test");
     expect(resolvePricing("cliproxy", "exclusive-model")).toMatchObject({ modelProviderId: "reseller-a", status: "models-dev-alias" });
@@ -127,6 +135,18 @@ describe("proxy provider fallback", () => {
     setPricingCatalog(proxyFixture, "test");
     expect(resolvePricing("openai", "grok-4.6")).toMatchObject({ modelProviderId: "openai", price: null, status: "unknown" });
     expect(resolvePricing("openai", "gpt-5.6-sol-high")).toMatchObject({ modelProviderId: "openai", price: null, status: "unknown" });
+  });
+
+  it("prices a community variant against a provider the agent already resolved", () => {
+    setPricingCatalog(proxyFixture, "test");
+    // pi resolves the provider from the model family and reports the
+    // decorated community id with it, so pricing re-resolves within the
+    // already-known provider instead of taking the catalog-less proxy path.
+    expect(resolvePricing("alibaba", "dealignai-qwen4-35b-a3b")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 } });
+    expect(resolvePricing("alibaba", "qwen4-35b-a3b-unbound")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 } });
+    expect(resolvePricing("alibaba", "qwen4-35b-a3b-custom-qwen4-35b-abliterated")).toMatchObject({ modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 } });
+    // An effort suffix stays exact-only within a first-party provider.
+    expect(resolvePricing("alibaba", "qwen4-35b-a3b-xhigh")).toMatchObject({ modelProviderId: "alibaba", price: null, status: "unknown" });
   });
 
   it("leaves models missing from the catalog unpriced", () => {
