@@ -20,6 +20,7 @@ import plugin, {
   kilocodeCommand, openCodeCommand, openCodeSql, openCodeV2Sql, runHostCommand, syncDevin, syncKilocode, syncOpenCode, syncOpenCodeGo,
 } from "./server";
 import { resetPricingCatalog, setPricingCatalog } from "./lib/pricing";
+import { setAgentTracked, type BuiltinAgentId } from "./lib/agent-templates";
 import { getEmptyUsageView, getSourceIssueMessage } from "./lib/usage-view-state";
 import { groupProviderLimits, type ProviderLimitSource } from "./lib/provider-limits";
 import { providerResetAction } from "./lib/provider-resets";
@@ -223,7 +224,8 @@ describe("Freebuff retirement upgrade", () => {
       for (let startup = 0; startup < 2; startup++) {
         await plugin(bb);
         const dashboard = await handlers!.dashboard();
-        expect(dashboard.sources.map((source) => source.agentId)).toEqual(["codex-work", "kilocode"]);
+        // Kilo Code is off by default and has no history, so its old state is hidden.
+        expect(dashboard.sources.map((source) => source.agentId)).toEqual(["codex-work"]);
         expect(activeStates()).toEqual(activeStatesBefore);
         expect(history()).toEqual(historyBefore);
         expect(getSourceIssueMessage(dashboard.machines, dashboard.sources)).toBeNull();
@@ -239,6 +241,87 @@ describe("Freebuff retirement upgrade", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("tracked agents", () => {
+  function boot(seed?: (db: Database) => void) {
+    const db = new Database(":memory:");
+    let handlers: {
+      sync: () => unknown;
+      dashboard: () => Promise<{ sync: { running: boolean } }>;
+      trackedAgents: () => { agents: Array<{ id: string; enabled: boolean; recordCount: number }> };
+      setAgentTracked: (input: { id: string; enabled: boolean }) => unknown;
+    } | undefined;
+    const worker = hostWorker((command) => fakeHostScanOutput(agentIdFromCommand(command) ?? "unknown", []));
+    const bb = {
+      settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
+      storage: {
+        database: vi.fn(() => db),
+        migrate: vi.fn((_db: unknown, statements: string[]) => {
+          // Seed history the way an older release left it, before the tracking table exists.
+          for (const statement of statements.slice(0, -1)) db.exec(statement);
+          seed?.(db);
+          db.exec(statements.at(-1)!);
+        }),
+      },
+      rpc: { register: vi.fn((_contract: unknown, registered: unknown) => { handlers = registered as typeof handlers; }) },
+      sdk: {
+        hosts: {
+          list: vi.fn(async () => [{ id: "host-1", name: "Machine", status: "connected" }]),
+          directory: vi.fn(async () => ({ directory: "/home/user" })),
+        },
+      },
+      hosts: worker,
+      realtime: { publish: vi.fn() },
+      background: { service: vi.fn() },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    } as unknown as BbPluginApi;
+    return { db, bb, worker, handlers: () => handlers! };
+  }
+  const scanned = (worker: ReturnType<typeof hostWorker>) =>
+    [...new Set(worker.commands.map(agentIdFromCommand).filter(Boolean))].sort();
+
+  it("tracks only Claude Code and Codex on a fresh install", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      expect(handlers().trackedAgents().agents.filter(agent => agent.enabled).map(agent => agent.id)).toEqual(["claude", "codex"]);
+      handlers().sync();
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      expect(scanned(worker)).toEqual(["claude", "codex"]);
+    } finally { db.close(); }
+  });
+
+  it("keeps tracking agents that already have history after an upgrade", async () => {
+    const { db, bb, handlers } = boot((db) => {
+      const insert = db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
+        cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens)
+        VALUES (?, '2026-01-01T00:00:00Z', '2026-01-01', ?, ?, 'm', 0, 0, 1, 0, 0, 1, 0)`);
+      insert.run("a", "pi", "Pi");
+      insert.run("b", "codex-work", "Codex (work)");
+      insert.run("c", "custom-goose", "Goose");
+    });
+    try {
+      await plugin(bb);
+      const agents = handlers().trackedAgents().agents;
+      expect(agents.filter(agent => agent.enabled).map(agent => agent.id)).toEqual(["claude", "codex", "pi"]);
+      expect(agents.find(agent => agent.id === "codex")?.recordCount).toBe(1);
+    } finally { db.close(); }
+  });
+
+  it("scans an agent once it is added and stops when it is removed", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      handlers().setAgentTracked({ id: "copilot", enabled: true });
+      handlers().setAgentTracked({ id: "codex", enabled: false });
+      await vi.waitFor(() => expect(scanned(worker)).toContain("copilot"));
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      expect(scanned(worker)).toEqual(["claude", "copilot"]);
+      expect(() => handlers().setAgentTracked({ id: "goose", enabled: true })).toThrow(/Unknown agent/);
+    } finally { db.close(); }
   });
 });
 
@@ -320,6 +403,8 @@ describe("sync RPC", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, targetAgent as BuiltinAgentId, true);
+    setAgentTracked(db, "copilot", true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -396,6 +481,7 @@ describe("sync RPC", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, "dsh" as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -1374,6 +1460,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, "devin" as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -1906,6 +1993,7 @@ describe("retained usage through the real sync path", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, targetAgent as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
     await vi.waitFor(async () => expect((await handlers!.dashboard()).sync.running).toBe(false));
     return { db, syncAgain: async () => {

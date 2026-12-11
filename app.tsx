@@ -14,6 +14,7 @@ import { useMediaQuery } from "@/components/ui/hooks/use-media-query";
 import { UsageDashboardSkeleton } from "@/components/usage-dashboard-skeleton";
 import { ProviderLogo, ProviderLogoCatalog, BRAND_COLORS, modelLogoId } from "@/components/provider-logo";
 import { CustomAgentsSettings } from "@/components/custom-agents-settings";
+import { TrackedAgentsSettings } from "@/components/tracked-agents-settings";
 import { paginateItems } from "@/lib/pagination";
 import { compareUsage, nextUsageSort, type MetricMode, type UsageSort } from "@/lib/usage-sort";
 import type { UsageSyncSnapshot } from "@/lib/sync-coordinator";
@@ -1619,6 +1620,12 @@ export default definePluginApp((app) => {
     path: "usage",
     component: UsageDashboard,
     headerContent: UsageHeaderControls,
+  });
+  app.slots.settingsSection({
+    id: "tracked-agents",
+    title: "Coding agents",
+    description: "Claude Code and Codex are tracked by default. Add any other agent you use.",
+    component: TrackedAgentsSettings,
   });
   app.slots.settingsSection({
     id: "custom-agents",

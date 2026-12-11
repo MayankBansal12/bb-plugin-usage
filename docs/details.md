@@ -4,7 +4,7 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ## Behavior
 
-- Collect usage from Codex, Claude Code, GitHub Copilot, DeepSeek Harness, Devin, FX, Grok Agent, Kilo Code, OpenCode, Pi, Prime Agent, Antigravity, and Thaura.
+- Track Claude Code and Codex by default. GitHub Copilot, DeepSeek Harness, Devin, FX, Grok Agent, Kilo Code, OpenCode, Pi, Prime Agent, Antigravity, and Thaura are ready-made templates: add them from **Settings → Coding agents** with one click. Only tracked agents are scanned, so a default install stays light. Removing an agent stops scanning and keeps its history. Upgrades keep tracking every agent that already has usage.
 - Separate the coding agent from the underlying model provider.
 - Group charts and usage shares by agent or model provider.
 - Switch the chart and provider shares between cost and tokens.
@@ -22,6 +22,12 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 - Sync automatically every 15 minutes or manually from the dashboard.
 
 ## Data sources
+
+### Built-in agents
+
+**Settings → Coding agents** lists the agents being tracked and the built-in
+templates you can add. Each one shows where its usage comes from. Grok Build
+and OpenCode Go limits are read only while Grok Agent or OpenCode is tracked.
 
 ### Custom coding agents
 

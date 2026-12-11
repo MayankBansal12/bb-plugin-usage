@@ -27,6 +27,7 @@ import { HOST_COMMAND_OUTPUT_MAX_BYTES, usageHostContract } from "./lib/host-con
 import { createCustomSources, customSourcesMigration, customSourceLogoMigration } from "./lib/custom-sources";
 import { customSourcesCli } from "./lib/custom-sources-cli";
 import { customAgentId, customSourceKey } from "./lib/custom-usage";
+import { BUILTIN_AGENTS, isBuiltinAgentId, setAgentTracked, trackedAgentIds, trackedAgentsMigration, type BuiltinAgentId } from "./lib/agent-templates";
 
 const usageRecordSchema = z.object({
   day: z.string(), agentId: z.string(), agentName: z.string(),
@@ -84,6 +85,13 @@ export const rpcContract = defineRpcContract({
     limits: z.array(providerLimitSchema), accountPoolError: z.string().nullable(),
   }) },
   sync: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
+  trackedAgents: { input: z.null(), output: z.object({
+    agents: z.array(z.object({
+      id: z.string(), name: z.string(), source: z.string(), enabled: z.boolean(),
+      defaultEnabled: z.boolean(), recordCount: z.number().int(),
+    })),
+  }) },
+  setAgentTracked: { input: z.object({ id: z.string().min(1).max(40), enabled: z.boolean() }).strict(), output: z.object({ ok: z.literal(true) }) },
   customSources: { input: z.null(), output: z.object({
     machines: z.array(filterOptionSchema), sources: z.array(customSourceStatusSchema),
   }) },
@@ -93,21 +101,7 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Machine = { id: string; name: string };
 type CollectorSettings = { codexHomes?: string; piSessionRoots: string; primeSessionRoots: string };
 
-const AGENTS = [
-  { id: "codex", name: "Codex" },
-  { id: "claude", name: "Claude Code" },
-  { id: "copilot", name: "GitHub Copilot" },
-  { id: "dsh", name: "DeepSeek Harness" },
-  { id: "devin", name: "Devin" },
-  { id: "fx", name: "FX" },
-  { id: "grok", name: "Grok Agent" },
-  { id: "kilocode", name: "Kilo Code" },
-  { id: "opencode", name: "OpenCode" },
-  { id: "pi", name: "Pi" },
-  { id: "prime", name: "Prime Agent" },
-  { id: "antigravity", name: "Antigravity" },
-  { id: "thaura", name: "Thaura" },
-] as const satisfies ReadonlyArray<{ id: AgentId; name: string }>;
+const AGENTS: ReadonlyArray<{ id: BuiltinAgentId; name: string }> = BUILTIN_AGENTS.map(({ id, name }) => ({ id, name }));
 
 const LIMIT_PROVIDERS = [
   { keys: ["codex"], id: "codex", name: "Codex" },
@@ -1062,7 +1056,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
     since: () => historyStartDay(),
@@ -1100,10 +1094,12 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const collectorSettings = await settings.get();
+      const enabled = trackedAgentIds(db);
+      const tracked = AGENTS.filter(agent => enabled.has(agent.id));
       // Finish built-in collection on every machine before running user adapters.
       const syncBuiltins = async (machine: (typeof machines)[number]) => {
         if (machine.status !== "connected") {
-          for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
+          for (const agent of tracked) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
           return;
         }
         let home: string;
@@ -1114,26 +1110,30 @@ export default async function plugin(bb: BbPluginApi) {
           })).directory;
         } catch (error) {
           const message = `Machine home directory could not be resolved: ${errorMessage(error)}`;
-          for (const agent of AGENTS) upsertState(db, machine.id, agent.id, "unavailable", countForMachine(db, machine.id, agent.id), message, false);
+          for (const agent of tracked) upsertState(db, machine.id, agent.id, "unavailable", countForMachine(db, machine.id, agent.id), message, false);
           return;
         }
-        await Promise.all([
-          syncJsonAgent(bb, db, machine, home, "codex", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "claude", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "copilot", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "dsh", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "fx", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "grok", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "pi", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "prime", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "antigravity", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncJsonAgent(bb, db, machine, home, "thaura", collectorSettings, timeoutSignal(JSON_AGENT_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncDevin(bb, db, machine, home, timeoutSignal(DEVIN_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncKilocode(bb, db, machine, home, timeoutSignal(KILOCODE_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncOpenCode(bb, db, machine, timeoutSignal(OPENCODE_SYNC_TIMEOUT_MS, serviceSignal)),
-          syncGrokLimits(bb, db, machine, timeoutSignal(60_000, serviceSignal)),
-          syncOpenCodeGo(bb, db, machine, timeoutSignal(OPENCODE_GO_SYNC_TIMEOUT_MS, serviceSignal)),
-        ]);
+        const signal = (ms: number) => timeoutSignal(ms, serviceSignal);
+        const json = (agentId: HostJsonAgentId) => syncJsonAgent(bb, db, machine, home, agentId, collectorSettings, signal(JSON_AGENT_SYNC_TIMEOUT_MS));
+        const collectors: Record<BuiltinAgentId, () => Promise<unknown>> = {
+          codex: () => json("codex"),
+          claude: () => json("claude"),
+          copilot: () => json("copilot"),
+          dsh: () => json("dsh"),
+          fx: () => json("fx"),
+          grok: () => Promise.all([json("grok"), syncGrokLimits(bb, db, machine, signal(60_000))]),
+          pi: () => json("pi"),
+          prime: () => json("prime"),
+          antigravity: () => json("antigravity"),
+          thaura: () => json("thaura"),
+          devin: () => syncDevin(bb, db, machine, home, signal(DEVIN_SYNC_TIMEOUT_MS)),
+          kilocode: () => syncKilocode(bb, db, machine, home, signal(KILOCODE_SYNC_TIMEOUT_MS)),
+          opencode: () => Promise.all([
+            syncOpenCode(bb, db, machine, signal(OPENCODE_SYNC_TIMEOUT_MS)),
+            syncOpenCodeGo(bb, db, machine, signal(OPENCODE_GO_SYNC_TIMEOUT_MS)),
+          ]),
+        };
+        await Promise.all(tracked.map(agent => collectors[agent.id]()));
       };
       for (const machine of machines) {
         if (serviceSignal?.aborted) throw serviceSignal.reason;
@@ -1188,10 +1188,11 @@ export default async function plugin(bb: BbPluginApi) {
           const connectedMachineIds = new Set(
             machines.filter((machine) => machine.status === "connected").map((machine) => machine.id),
           );
+          const enabled = trackedAgentIds(db);
           return loadCodexResetCredits(bb, groupProviderLimits([
             ...await loadProviderLimits(bb, machines, db),
-            ...loadStoredOpenCodeGoLimits(db, connectedMachineIds),
-            ...loadStoredGrokLimits(db, connectedMachineIds),
+            ...enabled.has("opencode") ? loadStoredOpenCodeGoLimits(db, connectedMachineIds) : [],
+            ...enabled.has("grok") ? loadStoredGrokLimits(db, connectedMachineIds) : [],
           ]));
         })(),
         loadAccountPoolLimits({ refreshAccountId }),
@@ -1215,8 +1216,11 @@ export default async function plugin(bb: BbPluginApi) {
       const machineNames = new Map(machines.map((machine) => [machine.id, machine.name]));
       const rows = db.prepare(dashboardRecordsSql()).all() as Array<Omit<DashboardRecord, "machineName">>;
       const records = rows.map((row) => ({ ...row, machineName: machineNames.get(row.machineId) ?? "Unknown machine" }));
-      const sources = db.prepare(`SELECT machine_id machineId, provider_id agentId, status, last_attempt_at lastAttemptAt,
+      const allSources = db.prepare(`SELECT machine_id machineId, provider_id agentId, status, last_attempt_at lastAttemptAt,
         last_success_at lastSuccessAt, record_count recordCount, error FROM usage_sync_state ORDER BY machine_id, provider_id`).all() as SourceState[];
+      // Turned-off agents keep their history but no longer report sync health.
+      const enabled = trackedAgentIds(db);
+      const sources = allSources.filter(source => !isBuiltinAgentId(source.agentId) || enabled.has(source.agentId));
       const sync = syncCoordinator.snapshot();
       const modelProviders = db.prepare(`SELECT model_provider_id id, MAX(model_provider_name) name
         FROM usage_events GROUP BY model_provider_id ORDER BY name`).all() as Array<{ id: string; name: string }>;
@@ -1245,6 +1249,28 @@ export default async function plugin(bb: BbPluginApi) {
     providerLimits: readProviderLimits,
     sync() {
       void syncAll().catch((error) => bb.log.error(`Usage sync failed: ${errorMessage(error)}`));
+      return { ok: true as const };
+    },
+    trackedAgents() {
+      const enabled = trackedAgentIds(db);
+      const counts = new Map((db.prepare(`SELECT CASE WHEN provider_id LIKE 'codex-%' THEN 'codex' ELSE provider_id END id,
+        COUNT(*) count FROM usage_events GROUP BY 1`).all() as Array<{ id: string; count: number }>).map(row => [row.id, row.count]));
+      return {
+        agents: BUILTIN_AGENTS.map(agent => ({
+          ...agent, enabled: enabled.has(agent.id), recordCount: counts.get(agent.id) ?? 0,
+        })),
+      };
+    },
+    setAgentTracked({ id, enabled }) {
+      if (!isBuiltinAgentId(id)) throw new Error("Unknown agent. Add other agents as custom coding agents.");
+      setAgentTracked(db, id, enabled);
+      if (!enabled) db.prepare("DELETE FROM usage_sync_state WHERE provider_id=?").run(id);
+      bb.realtime.publish("usage-updated", { stage: "completed" });
+      if (enabled) {
+        // A scan already in flight read the old list; collect again once it ends.
+        const inFlight = syncCoordinator.snapshot().running ? syncAll().catch(() => undefined) : Promise.resolve();
+        void inFlight.then(() => syncAll()).catch((error) => bb.log.error(`Usage sync failed: ${errorMessage(error)}`));
+      }
       return { ok: true as const };
     },
     async customSources() {
