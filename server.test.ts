@@ -250,7 +250,7 @@ describe("tracked agents", () => {
     let handlers: {
       sync: () => unknown;
       dashboard: () => Promise<{ sync: { running: boolean } }>;
-      trackedAgents: () => { agents: Array<{ id: string; enabled: boolean; recordCount: number }> };
+      agents: () => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string }> }>;
       setAgentTracked: (input: { id: string; enabled: boolean }) => unknown;
     } | undefined;
     const worker = hostWorker((command) => fakeHostScanOutput(agentIdFromCommand(command) ?? "unknown", []));
@@ -261,9 +261,10 @@ describe("tracked agents", () => {
         database: vi.fn(() => db),
         migrate: vi.fn((_db: unknown, statements: string[]) => {
           // Seed history the way an older release left it, before the tracking table exists.
-          for (const statement of statements.slice(0, -1)) db.exec(statement);
+          const tracking = statements.findIndex(statement => statement.includes("CREATE TABLE tracked_agents"));
+          for (const statement of statements.slice(0, tracking)) db.exec(statement);
           seed?.(db);
-          db.exec(statements.at(-1)!);
+          for (const statement of statements.slice(tracking)) db.exec(statement);
         }),
       },
       rpc: { register: vi.fn((_contract: unknown, registered: unknown) => { handlers = registered as typeof handlers; }) },
@@ -283,14 +284,16 @@ describe("tracked agents", () => {
   const scanned = (worker: ReturnType<typeof hostWorker>) =>
     [...new Set(worker.commands.map(agentIdFromCommand).filter(Boolean))].sort();
 
-  it("tracks only Claude Code and Codex on a fresh install", async () => {
+  it("tracks only the primary agents on a fresh install", async () => {
     const { db, bb, worker, handlers } = boot();
     try {
       await plugin(bb);
-      expect(handlers().trackedAgents().agents.filter(agent => agent.enabled).map(agent => agent.id)).toEqual(["claude", "codex"]);
+      expect((await handlers().agents()).agents.filter(agent => agent.enabled).map(agent => agent.id))
+        .toEqual(["codex", "claude", "opencode", "pi", "antigravity", "grok", "cursor"]);
       handlers().sync();
       await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
-      expect(scanned(worker)).toEqual(["claude", "codex"]);
+      // OpenCode and Cursor are read through their own commands and provider limits.
+      expect(scanned(worker)).toEqual(["antigravity", "claude", "codex", "grok", "pi"]);
     } finally { db.close(); }
   });
 
@@ -299,15 +302,16 @@ describe("tracked agents", () => {
       const insert = db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
         cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens)
         VALUES (?, '2026-01-01T00:00:00Z', '2026-01-01', ?, ?, 'm', 0, 0, 1, 0, 0, 1, 0)`);
-      insert.run("a", "pi", "Pi");
+      insert.run("a", "kilocode", "Kilo Code");
       insert.run("b", "codex-work", "Codex (work)");
       insert.run("c", "custom-goose", "Goose");
     });
     try {
       await plugin(bb);
-      const agents = handlers().trackedAgents().agents;
-      expect(agents.filter(agent => agent.enabled).map(agent => agent.id)).toEqual(["claude", "codex", "pi"]);
-      expect(agents.find(agent => agent.id === "codex")?.recordCount).toBe(1);
+      const { agents } = await handlers().agents();
+      expect(agents.filter(agent => agent.enabled).map(agent => agent.id))
+        .toEqual(["codex", "claude", "opencode", "pi", "antigravity", "grok", "cursor", "kilocode"]);
+      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 0, status: "waiting" });
     } finally { db.close(); }
   });
 
@@ -319,8 +323,8 @@ describe("tracked agents", () => {
       handlers().setAgentTracked({ id: "codex", enabled: false });
       await vi.waitFor(() => expect(scanned(worker)).toContain("copilot"));
       await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
-      expect(scanned(worker)).toEqual(["claude", "copilot"]);
-      expect(() => handlers().setAgentTracked({ id: "goose", enabled: true })).toThrow(/Unknown agent/);
+      expect(scanned(worker)).toEqual(["antigravity", "claude", "copilot", "grok", "pi"]);
+      await expect(Promise.resolve().then(() => handlers().setAgentTracked({ id: "goose", enabled: true }))).rejects.toThrow(/Unknown agent/);
     } finally { db.close(); }
   });
 });

@@ -4,7 +4,7 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ## Behavior
 
-- Track Claude Code and Codex by default. GitHub Copilot, DeepSeek Harness, Devin, FX, Grok Agent, Kilo Code, OpenCode, Pi, Prime Agent, Antigravity, and Thaura are ready-made templates: add them from **Settings → Coding agents** with one click. Only tracked agents are scanned, so a default install stays light. Removing an agent stops scanning and keeps its history. Upgrades keep tracking every agent that already has usage.
+- Track Codex, Claude Code, OpenCode, Pi, Antigravity, Grok, and Cursor by default. GitHub Copilot, DeepSeek Harness, Devin, FX, Kilo Code, Prime Agent, and Thaura are one click away in **Settings → Coding agents → Add agent**. Only tracked agents are scanned. Removing an agent stops scanning and keeps its history. Upgrades keep tracking every agent that already has usage.
 - Separate the coding agent from the underlying model provider.
 - Group charts and usage shares by agent or model provider.
 - Switch the chart and provider shares between cost and tokens.
@@ -25,20 +25,22 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ### Built-in agents
 
-**Settings → Coding agents** lists the agents being tracked and the built-in
-templates you can add. Each one shows where its usage comes from. Grok Build
-and OpenCode Go limits are read only while Grok Agent or OpenCode is tracked.
+**Settings → Coding agents** shows each tracked agent as a tile with its tokens
+from the last 30 days, or a sync problem. Hover a tile to remove it. **Add agent**
+opens a searchable catalog; one click starts tracking. Grok Build, OpenCode Go,
+and Cursor limits are read only while that agent is tracked.
 
 ### Custom coding agents
 
-Track any other coding agent from the plugin's settings: under **Custom coding
-agents**, enter its name and (optionally) where it stores usage data, pick the
-machines, and choose **Add with bb**. A chat opens with the request filled in.
-bb then follows the bundled [usage-custom-source skill](../skills/usage-custom-source/SKILL.md):
-it reads the agent's usage data, writes a small adapter on each machine, tests
-it, and adds it, using a built-in logo or the official one it finds. The agent
-then shows up in the dashboard and syncs every 15 minutes. Any bb chat works
-too: “Use the usage-custom-source skill to add Goose to Usage.”
+Track any other coding agent from **Settings → Coding agents → Add agent →
+Another agent** (or search for it and pick **Add “name”**). Enter its name,
+optionally upload a logo and say where it keeps usage logs, then choose **Set up
+with bb**. A chat opens with the request filled in, and bb follows the bundled
+[usage-custom-source skill](../skills/usage-custom-source/SKILL.md): it finds the
+agent's usage data on your connected machines, writes a small adapter on each,
+tests it, and adds it. Without an uploaded logo, bb uses a built-in or official
+one; hover the agent's tile to change it later. Any bb chat works too: “Use the
+usage-custom-source skill to add Goose to Usage.”
 
 Adapters print usage numbers only (see the [adapter contract](../skills/usage-custom-source/references/adapter-contract.md)).
 Re-syncing replaces matching record IDs without double counting, and a failed update or disable keeps history.

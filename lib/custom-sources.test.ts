@@ -26,7 +26,7 @@ async function setup() {
   const db = new Database(":memory:");
   closes.push(() => db.close());
   let cli: ReturnType<typeof customSourcesCli>;
-  let handlers: { dashboard(): Promise<any>; sync(): unknown; customSources(): Promise<any> };
+  let handlers: { dashboard(): Promise<any>; sync(): unknown; agents(): Promise<any>; setAgentTracked(input: { id: string; enabled: boolean }): Promise<unknown>; setAgentLogo(input: { id: string; logo: string }): unknown };
   let service: { start(signal: AbortSignal): Promise<void> };
   let migrations = 0;
   let output = JSON.stringify(event());
@@ -60,7 +60,8 @@ async function setup() {
   return { db, bb, collect, machines, run, add, rows, response,
     setOutput: (text: string) => { output = text; },
     dashboard: () => handlers!.dashboard(), trigger: () => handlers!.sync(),
-    settings: () => handlers!.customSources(),
+    settings: () => handlers!.agents(),
+    handlers: () => handlers!,
     restart: () => plugin(bb),
   };
 }
@@ -128,10 +129,10 @@ describe("custom source CLI and real storage", () => {
     expect(h.rows()).toEqual([]);
     expect((await h.run("sync")).data).toEqual({ recordCount: 0, processedTokens: 0, sample: [] });
   });
-  it("reports machine discovery failures in settings while the dashboard keeps its fallback", async () => {
+  it("keeps settings and the dashboard usable when machine discovery fails", async () => {
     const h = await setup();
     vi.mocked(h.bb.sdk.hosts.list).mockRejectedValue(new Error("Host list unavailable"));
-    await expect(h.settings()).rejects.toThrow("Host list unavailable");
+    expect((await h.settings()).agents.filter((agent: { enabled: boolean }) => agent.enabled)).toHaveLength(7);
     expect((await h.dashboard()).machines).toEqual([]);
   });
   it("collects built-ins on all machines before waiting on a custom adapter", async () => {
@@ -150,17 +151,24 @@ describe("custom source CLI and real storage", () => {
     }
   });
 
-  it("lists machines and registered sources with status for the settings page", async () => {
+  it("lists custom agents for the settings page, and pauses, resumes, and re-brands them", async () => {
     const h = await setup();
-    expect(rpcContract.customSources.output.parse(await h.settings())).toMatchObject({ sources: [], machines: [{ id: "host-1" }, { id: "host-2" }] });
+    const custom = async () => rpcContract.agents.output.parse(await h.settings()).agents.filter(agent => agent.kind === "custom");
+    expect(await custom()).toEqual([]);
     await h.add(["--logo-url", "https://agent.example/logo.svg"]);
-    const result = rpcContract.customSources.output.parse(await h.settings());
-    expect(result.sources).toEqual([expect.objectContaining({
-      id: "example", name: "Example", machineId: "host-1", machineName: "Laptop", enabled: true,
-      status: "ready", recordCount: 1, logoUrl: "https://agent.example/logo.svg",
+    expect(await custom()).toEqual([expect.objectContaining({
+      id: "custom-example", name: "Example", enabled: true, status: "tracking",
+      description: "Custom · Laptop", logoUrl: "https://agent.example/logo.svg", failedMachines: [],
     })]);
-    await h.run("disable");
-    expect((await h.settings()).sources[0]).toMatchObject({ enabled: false, status: "paused" });
+    const png = "data:image/png;base64,iVBORw0KGgo=";
+    h.handlers().setAgentLogo({ id: "example", logo: png });
+    expect((await custom())[0].logoUrl).toBe(png);
+    expect((await h.dashboard()).agents).toContainEqual(expect.objectContaining({ id: "custom-example", logoUrl: png }));
+    expect(() => rpcContract.setAgentLogo.input.parse({ id: "example", logo: "data:image/svg+xml;base64,PHN2Zz4=" })).toThrow();
+    await h.handlers().setAgentTracked({ id: "custom-example", enabled: false });
+    expect((await custom())[0]).toMatchObject({ enabled: false });
+    await h.handlers().setAgentTracked({ id: "custom-example", enabled: true });
+    await vi.waitFor(async () => expect((await custom())[0]).toMatchObject({ enabled: true, status: "tracking" }));
   });
   it("preserves per-request cost precision through storage, aggregation and repricing", async () => {
     const h = await setup();

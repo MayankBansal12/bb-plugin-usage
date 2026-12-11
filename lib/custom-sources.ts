@@ -135,6 +135,14 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
     });
   }
 
+  // Resume a removed agent with its saved adapter. The caller starts the scan.
+  async function enable(id: string, machineId: string) {
+    await serial({ id, machineId }, async () => {
+      get(id, machineId);
+      db.prepare("UPDATE custom_usage_sources SET enabled=1 WHERE id=? AND machine_id=?").run(id, machineId);
+    });
+  }
+
   function status() {
     const rows = db.prepare(`SELECT ${columns},
       COALESCE(s.status, 'no-data') status, s.last_attempt_at lastAttemptAt,
@@ -158,5 +166,5 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
       });
     }
   }
-  return { add, test, sync, disable, list, status, syncMachine };
+  return { add, test, sync, disable, enable, list, status, syncMachine };
 }
