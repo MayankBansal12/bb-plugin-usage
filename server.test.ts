@@ -20,6 +20,7 @@ import plugin, {
   kilocodeCommand, openCodeCommand, openCodeSql, openCodeV2Sql, runHostCommand, syncDevin, syncKilocode, syncOpenCode, syncOpenCodeGo,
 } from "./server";
 import { resetPricingCatalog, setPricingCatalog } from "./lib/pricing";
+import { setAgentTracked, type BuiltinAgentId } from "./lib/agent-templates";
 import { getEmptyUsageView, getSourceIssueMessage } from "./lib/usage-view-state";
 import { groupProviderLimits, type ProviderLimitSource } from "./lib/provider-limits";
 import { providerResetAction } from "./lib/provider-resets";
@@ -36,8 +37,8 @@ function localDay(ts: number): string {
 const SCAN_BEGIN = "__BB_USAGE_SCAN_BEGIN__";
 const SCAN_END = "__BB_USAGE_SCAN_END__";
 
-function fakeHostScanOutput(agentId: string, rows: Array<Record<string, unknown>>) {
-  const scan = { agentId, fileCount: 1, changedFileCount: 1, reusedFileCount: 0, failureCount: 0, error: null, rows };
+function fakeHostScanOutput(agentId: string, rows: Array<Record<string, unknown>>, fileCount = 1) {
+  const scan = { agentId, fileCount, changedFileCount: 1, reusedFileCount: 0, failureCount: 0, error: null, rows };
   const encoded = gzipSync(Buffer.from(JSON.stringify(scan))).toString("base64");
   return `${SCAN_BEGIN}\n${encoded}\n${SCAN_END}\n`;
 }
@@ -207,7 +208,7 @@ describe("Freebuff retirement upgrade", () => {
               db.prepare("INSERT INTO usage_event_sources VALUES ('legacy-freebuff', 'legacy-source')").run();
             }
             historyBefore = history();
-            activeStatesBefore = activeStates();
+            activeStatesBefore = activeStates().map(row => ({ ...row as object, missing_scans: 0 }));
           }
           for (const statement of statements.slice(appliedMigrations)) db.exec(statement);
           appliedMigrations = statements.length;
@@ -223,7 +224,8 @@ describe("Freebuff retirement upgrade", () => {
       for (let startup = 0; startup < 2; startup++) {
         await plugin(bb);
         const dashboard = await handlers!.dashboard();
-        expect(dashboard.sources.map((source) => source.agentId)).toEqual(["codex-work", "kilocode"]);
+        // Kilo Code is off by default and has no history, so its old state is hidden.
+        expect(dashboard.sources.map((source) => source.agentId)).toEqual(["codex-work"]);
         expect(activeStates()).toEqual(activeStatesBefore);
         expect(history()).toEqual(historyBefore);
         expect(getSourceIssueMessage(dashboard.machines, dashboard.sources)).toBeNull();
@@ -233,12 +235,156 @@ describe("Freebuff retirement upgrade", () => {
         expect(dashboard.records).toHaveLength(withHistory ? 1 : 0);
         if (withHistory) {
           expect(dashboard.records[0]).toMatchObject({ agentId: "freebuff", costUsd: 0.0042, processedTokens: 1950 });
-          expect(dashboard.agents).toContainEqual({ id: "freebuff", name: "Freebuff" });
+          expect(dashboard.agents).toContainEqual({ id: "freebuff", name: "Freebuff", status: "stopped" });
         }
       }
     } finally {
       db.close();
     }
+  });
+});
+
+describe("tracked agents", () => {
+  function boot(seed?: (db: Database) => void) {
+    const db = new Database(":memory:");
+    let handlers: {
+      sync: () => unknown;
+      dashboard: () => Promise<{ sync: { running: boolean } }>;
+      discoverAgents: () => Promise<string[]>;
+      syncAgent: (input: { id: string }) => unknown;
+      agents: (input?: { start: string; end: string }) => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string; lastUsedDay: string | null; missingOn: unknown[] }> }>;
+      setAgentTracked: (input: { id: string; enabled: boolean }) => unknown;
+    } | undefined;
+    // No logs anywhere: every scan reports zero files.
+    const worker = hostWorker((command) => fakeHostScanOutput(agentIdFromCommand(command) ?? "unknown", [], 0));
+    const bb = {
+      settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
+      cli: { register: vi.fn() },
+      storage: {
+        database: vi.fn(() => db),
+        migrate: vi.fn((_db: unknown, statements: string[]) => {
+          // Seed history the way an older release left it, before the tracking table exists.
+          const tracking = statements.findIndex(statement => statement.includes("CREATE TABLE tracked_agents"));
+          for (const statement of statements.slice(0, tracking)) db.exec(statement);
+          seed?.(db);
+          for (const statement of statements.slice(tracking)) db.exec(statement);
+        }),
+      },
+      rpc: { register: vi.fn((_contract: unknown, registered: unknown) => { handlers = registered as typeof handlers; }) },
+      sdk: {
+        hosts: {
+          list: vi.fn(async () => [{ id: "host-1", name: "Machine", status: "connected" }]),
+          directory: vi.fn(async () => ({ directory: "/home/user" })),
+        },
+      },
+      hosts: worker,
+      realtime: { publish: vi.fn() },
+      background: { service: vi.fn() },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    } as unknown as BbPluginApi;
+    return { db, bb, worker, handlers: () => handlers! };
+  }
+  const scanned = (worker: ReturnType<typeof hostWorker>) =>
+    [...new Set(worker.commands.map(agentIdFromCommand).filter(Boolean))].sort();
+
+  it("tracks only the primary agents on a fresh install", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      expect((await handlers().agents()).agents.filter(agent => agent.enabled).map(agent => agent.id))
+        .toEqual(["codex", "claude", "opencode", "pi", "antigravity", "grok", "cursor"]);
+      handlers().sync();
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      // OpenCode and Cursor are read through their own commands and provider limits.
+      expect(scanned(worker)).toEqual(["antigravity", "claude", "codex", "grok", "pi"]);
+      // Every scan came back empty: no logs on this machine, which differs from logs without usage.
+      const agents = (await handlers().agents()).agents;
+      expect(agents.find(agent => agent.id === "antigravity")).toMatchObject({ status: "not-found", missingOn: [{ id: "host-1", name: "Machine" }] });
+      expect(agents.find(agent => agent.id === "cursor")?.status).toBe("limits");
+      expect(agents.find(agent => agent.id === "antigravity")).toMatchObject({ suggestStop: false });
+      for (let i = 0; i < 2; i++) {
+        handlers().sync();
+        await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      }
+      expect((await handlers().agents()).agents.find(agent => agent.id === "antigravity"))
+        .toMatchObject({ enabled: true, suggestStop: true });
+    } finally { db.close(); }
+  });
+
+  it("keeps tracking agents that already have history after an upgrade", async () => {
+    const { db, bb, handlers } = boot((db) => {
+      const insert = db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
+        cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens)
+        VALUES (?, '2026-01-01T00:00:00Z', '2026-01-01', ?, ?, 'm', 0, 0, 1, 0, 0, 1, 0)`);
+      insert.run("a", "kilocode", "Kilo Code");
+      insert.run("b", "codex-work", "Codex (work)");
+      insert.run("c", "custom-goose", "Goose");
+    });
+    try {
+      await plugin(bb);
+      const { agents } = await handlers().agents();
+      expect(agents.filter(agent => agent.enabled).map(agent => agent.id))
+        .toEqual(["codex", "claude", "opencode", "pi", "antigravity", "grok", "cursor", "kilocode"]);
+      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 0, status: "idle", lastUsedDay: "2026-01-01" });
+    } finally { db.close(); }
+  });
+
+  it("uses both boundaries of the viewer’s 30-day window, including Codex profiles", async () => {
+    const { db, bb, handlers } = boot();
+    try {
+      await plugin(bb);
+      const insert = db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
+        cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens)
+        VALUES (?, ?, ?, 'codex-work', 'Codex', 'm', 0, 0, ?, 0, 0, ?, 0)`);
+      for (const [day, tokens] of [["2026-11-12", 100], ["2026-11-13", 20], ["2026-12-12", 5], ["2026-12-13", 1000]]) {
+        insert.run(day, day, day, tokens, tokens);
+      }
+      const { agents } = await handlers().agents({ start: "2026-11-13", end: "2026-12-12" });
+      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 25, lastUsedDay: "2026-12-12" });
+    } finally { db.close(); }
+  });
+
+  it("excludes stopped agents from detection and never turns suggestions on", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      await handlers().setAgentTracked({ id: "fx", enabled: false });
+      worker.call.mockResolvedValueOnce(["fx", "copilot"] as never);
+      expect(await handlers().discoverAgents()).toEqual(["copilot"]);
+      expect(worker.call.mock.calls[0][1]).not.toContain("fx");
+      expect((await handlers().agents()).agents.find(agent => agent.id === "copilot")?.enabled).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it("coalesces targeted scans without marking the full dashboard synced", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      handlers().syncAgent({ id: "pi" });
+      handlers().syncAgent({ id: "pi" });
+      await vi.waitFor(() => expect(worker.commands).toHaveLength(1));
+      expect(scanned(worker)).toEqual(["pi"]);
+      expect(await handlers().dashboard()).toMatchObject({ lastSyncedAt: null });
+      expect(() => handlers().syncAgent({ id: "copilot" })).toThrow();
+    } finally { db.close(); }
+  });
+
+  it("scans an agent once it is added and stops when it is removed", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      handlers().setAgentTracked({ id: "copilot", enabled: true });
+      handlers().setAgentTracked({ id: "codex", enabled: false });
+      await vi.waitFor(() => expect(scanned(worker)).toContain("copilot"));
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      expect(scanned(worker)).toEqual(["copilot"]);
+      await handlers().setAgentTracked({ id: "copilot", enabled: false });
+      worker.commands.length = 0;
+      handlers().sync();
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      expect(scanned(worker)).toEqual(["antigravity", "claude", "grok", "pi"]);
+      await expect(Promise.resolve().then(() => handlers().setAgentTracked({ id: "goose", enabled: true }))).rejects.toThrow(/Unknown agent/);
+    } finally { db.close(); }
   });
 });
 
@@ -265,7 +411,7 @@ describe("sync RPC", () => {
     await plugin(bb);
 
     expect(handlers?.sync()).toEqual({ ok: true });
-    expect(bb.sdk.hosts.list).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(bb.sdk.hosts.list).toHaveBeenCalledOnce());
   });
 
   it.each(["antigravity", "copilot", "kilocode"])("dispatches %s through syncAll and stores its usage", async (targetAgent) => {
@@ -320,6 +466,8 @@ describe("sync RPC", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, targetAgent as BuiltinAgentId, true);
+    setAgentTracked(db, "copilot", true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -396,6 +544,7 @@ describe("sync RPC", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, "dsh" as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -1093,7 +1242,7 @@ describe("OpenCode query", () => {
       CREATE TABLE usage_event_sources (event_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (event_key, source_id));
       CREATE TABLE usage_sync_state (
         machine_id TEXT NOT NULL, provider_id TEXT NOT NULL, status TEXT NOT NULL, last_attempt_at TEXT,
-        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY (machine_id, provider_id)
+        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing_scans INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (machine_id, provider_id)
       );
       INSERT INTO usage_events (event_key) VALUES ('existing-event');
       INSERT INTO usage_sources (source_id, machine_id, machine_name, provider_id)
@@ -1129,7 +1278,7 @@ describe("OpenCode query", () => {
     expect(db.prepare("SELECT status, record_count recordCount, error FROM usage_sync_state").get()).toEqual({
       status: "skipped",
       recordCount: 1,
-      error: "OpenCode CLI is not installed; hosted OpenCode Go usage is already collected via Prime Agent sessions.",
+      error: "OpenCode CLI is not installed on this machine.",
     });
     expect(info).toHaveBeenCalledWith("Machine/opencode: skipped (no local OpenCode CLI)");
 
@@ -1221,7 +1370,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
       CREATE TABLE usage_event_sources (event_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (event_key, source_id));
       CREATE TABLE usage_sync_state (
         machine_id TEXT NOT NULL, provider_id TEXT NOT NULL, status TEXT NOT NULL, last_attempt_at TEXT,
-        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY (machine_id, provider_id)
+        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing_scans INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (machine_id, provider_id)
       );
     `);
     return db;
@@ -1374,6 +1523,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, "devin" as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
 
     await vi.waitFor(() => {
@@ -1906,6 +2056,7 @@ describe("retained usage through the real sync path", () => {
     } as unknown as BbPluginApi;
 
     await plugin(bb);
+    setAgentTracked(db, targetAgent as BuiltinAgentId, true);
     expect(handlers?.sync()).toEqual({ ok: true });
     await vi.waitFor(async () => expect((await handlers!.dashboard()).sync.running).toBe(false));
     return { db, syncAgain: async () => {
