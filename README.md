@@ -6,7 +6,7 @@ Track coding-agent tokens, cost, and subscription limits across every machine en
 
 ## Features
 
-- **Every agent in one place**: Codex, Claude Code, GitHub Copilot, DeepSeek Harness, Devin, FX, Grok Agent, Kilo Code, OpenCode, Pi, Prime Agent, Antigravity, and Thaura. Add any other agent from settings.
+- **Your agents, one click away**: Codex, Claude Code, OpenCode, Pi, Antigravity, Grok, and Cursor are tracked out of the box. GitHub Copilot, DeepSeek Harness, Devin, FX, Kilo Code, Prime Agent, and Thaura are in the Add agent catalog, and bb sets up any other agent for you, logo included.
 - **Cost and tokens**: daily charts and shares by agent or model provider, priced at standard API rates from [models.dev](https://models.dev).
 - **Breakdowns**: by model, project, or day, filtered by machine, agent, provider, and the last 7, 30, or 90 days.
 - **Subscription limits**: plan windows for Claude Code, Codex, Cursor, Grok Build, and OpenCode Go, including every Account Pooler account.

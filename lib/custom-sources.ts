@@ -6,7 +6,7 @@ import { usageHostContract } from "./host-contract";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type ResolvedSource = CustomSourceInput & { machineName: string };
-export type CustomSource = ResolvedSource & { enabled: number };
+export type CustomSource = ResolvedSource & { enabled: number; stopped: number };
 type CustomSourceState = { status: string; lastAttemptAt: string | null; lastSuccessAt: string | null; recordCount: number; error: string | null };
 export const customSourcesMigration = `CREATE TABLE custom_usage_sources (
   id TEXT NOT NULL, machine_id TEXT NOT NULL, machine_name TEXT NOT NULL,
@@ -14,7 +14,9 @@ export const customSourcesMigration = `CREATE TABLE custom_usage_sources (
   PRIMARY KEY (machine_id, id), UNIQUE (machine_id, adapter)
 );`;
 export const customSourceLogoMigration = "ALTER TABLE custom_usage_sources ADD COLUMN logo_url TEXT;";
-const columns = "c.id, c.machine_id machineId, c.machine_name machineName, c.name, c.adapter, c.enabled, COALESCE(c.logo_url,'') logoUrl";
+// Settings stops only active adapters. A CLI pause stays in force across a restart.
+export const customStopMigration = "ALTER TABLE custom_usage_sources ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;";
+const columns = "c.id, c.machine_id machineId, c.machine_name machineName, c.name, c.adapter, c.enabled, c.stopped, COALESCE(c.logo_url,'') logoUrl";
 
 export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
   since(): string;
@@ -82,7 +84,7 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
         const logoUrl = source.logoUrl === undefined ? prior?.logoUrl ?? null : source.logoUrl || null;
         db.prepare(`INSERT INTO custom_usage_sources (id,machine_id,machine_name,name,adapter,enabled,logo_url)
           VALUES (?,?,?,?,?,1,?) ON CONFLICT(machine_id,id) DO UPDATE SET
-          machine_name=excluded.machine_name,name=excluded.name,adapter=excluded.adapter,enabled=1,logo_url=excluded.logo_url`)
+          machine_name=excluded.machine_name,name=excluded.name,adapter=excluded.adapter,enabled=1,stopped=0,logo_url=excluded.logo_url`)
           .run(source.id, source.machineId, source.machineName, source.name, source.adapter, logoUrl);
         hooks.writeRecords(source, records);
         if (prior && prior.name !== source.name) {
@@ -127,12 +129,30 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
       signal?.throwIfAborted();
       const source = get(id, machineId);
       db.transaction(() => {
-        db.prepare("UPDATE custom_usage_sources SET enabled=0 WHERE id=? AND machine_id=?").run(id, machineId);
+        db.prepare("UPDATE custom_usage_sources SET enabled=0, stopped=0 WHERE id=? AND machine_id=?").run(id, machineId);
         hooks.setState(source, "paused", null, false);
       })();
       publish();
       return { ...source, enabled: 0 };
     });
+  }
+
+  async function setTracked(id: string, enabled: boolean) {
+    const rows = list().filter(row => row.id === id);
+    if (!rows.length) throw new Error("Unknown custom agent.");
+    if (enabled && !rows.some(row => row.enabled || row.stopped)) {
+      throw new Error("All adapters are paused. Use bb usage source add to resume a machine.");
+    }
+    await Promise.all(rows.map(row => serial(row, async () => {
+      const current = get(id, row.machineId);
+      if (enabled ? !current.stopped : !current.enabled) return;
+      db.transaction(() => {
+        db.prepare("UPDATE custom_usage_sources SET enabled=?, stopped=? WHERE id=? AND machine_id=?")
+          .run(Number(enabled), Number(!enabled), id, row.machineId);
+        hooks.setState(current, enabled ? "checking" : "paused", null, false);
+      })();
+    })));
+    publish();
   }
 
   function status() {
@@ -145,8 +165,8 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
     return rows.map(source => ({ ...source, enabled: Boolean(source.enabled) }));
   }
 
-  async function syncMachine(machine: { id: string; status: string }, signal?: AbortSignal) {
-    for (const source of list().filter(row => row.machineId === machine.id && row.enabled)) {
+  async function syncMachine(machine: { id: string; status: string }, signal?: AbortSignal, only?: string) {
+    for (const source of list().filter(row => row.machineId === machine.id && row.enabled && (!only || only === `custom-${row.id}`))) {
       if (signal?.aborted) return;
       if (machine.status !== "connected") {
         hooks.setState(source, "offline", null, false);
@@ -158,5 +178,5 @@ export function createCustomSources(bb: BbPluginApi, db: Database, hooks: {
       });
     }
   }
-  return { add, test, sync, disable, list, status, syncMachine };
+  return { add, test, sync, disable, setTracked, list, status, syncMachine };
 }

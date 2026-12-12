@@ -4,10 +4,14 @@ import { customSourceInput, customUsageEvent } from "./custom-usage-contract";
 
 export const HOST_COMMAND_OUTPUT_MAX_BYTES = 900_000;
 
+export const discoveryId = z.enum(["copilot", "dsh", "devin", "fx", "kilocode", "prime", "thaura"]);
+export type DiscoveryId = z.infer<typeof discoveryId>;
+
 // The server calls this on each enrolled machine's bb host worker (host.ts).
 // `run` executes one POSIX shell collector and returns its combined
 // stdout/stderr, so collection opens no terminals.
 export const usageHostContract = defineRpcContract({
+  discover: { input: z.array(discoveryId).max(7), output: z.array(discoveryId) },
   custom: {
     input: z.object({ adapter: customSourceInput.shape.adapter, since: z.iso.date() }),
     output: z.object({ adapter: z.string(), events: z.array(customUsageEvent).max(10_000) }),

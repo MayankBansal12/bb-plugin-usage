@@ -4,7 +4,7 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ## Behavior
 
-- Collect usage from Codex, Claude Code, GitHub Copilot, DeepSeek Harness, Devin, FX, Grok Agent, Kilo Code, OpenCode, Pi, Prime Agent, Antigravity, and Thaura.
+- Track Codex, Claude Code, OpenCode, Pi, Antigravity, Grok, and Cursor by default. GitHub Copilot, DeepSeek Harness, Devin, FX, Kilo Code, Prime Agent, and Thaura are one click away in **Settings → Coding agents → Add agent**. Only tracked agents are scanned. Removing an agent stops scanning and keeps its history. Upgrades keep tracking every agent that already has usage.
 - Separate the coding agent from the underlying model provider.
 - Group charts and usage shares by agent or model provider.
 - Switch the chart and provider shares between cost and tokens.
@@ -23,16 +23,49 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ## Data sources
 
+### Built-in agents
+
+**Settings → Coding agents** shows each tracked agent as a tile. When an agent
+has no tokens in the last 30 days, the tile explains why. Select a tile to
+see the source, token counts, last successful check and errors by machine.
+**Check again** scans just this agent. The date range uses the same 30 calendar
+days as the dashboard, ending today in your time zone.
+
+| Tile says | Meaning |
+| --- | --- |
+| *N* tokens | Usage in the last 30 days |
+| Last used *date* | Older history, nothing in the last 30 days |
+| No usage yet | Its logs exist, but hold no token usage yet |
+| No logs found | Every connected machine was scanned and none has its logs |
+| OpenCode CLI missing | The CLI is unavailable, so the database could not be checked |
+| Checking… | A connected machine hasn't been scanned yet |
+| *Machine* offline | No machine that runs it is connected |
+| Sync failed | A scan failed or was incomplete. With recent usage, the count stays visible alongside Partial |
+| Plan limits | Cursor: limits only, shown with your subscriptions |
+
+**Add agent** checks connected hosts for known files and directories in the
+default locations of catalog agents. These checks only read file metadata.
+A detected agent stays off until you add it. Manually stopped agents are
+excluded from discovery and remain available in the catalog. Adding an agent
+checks it right away. Cursor only provides subscription limits.
+
+**Stop tracking** keeps your history. Use **Undo** to resume or add the agent
+again later. After three consecutive checks find no logs on any machine, the
+details panel suggests stopping. Tracking never stops automatically. Use
+**Show only tracked agents** on the dashboard to exclude stopped agents from
+charts and totals for the current view.
+
 ### Custom coding agents
 
-Track any other coding agent from the plugin's settings: under **Custom coding
-agents**, enter its name and (optionally) where it stores usage data, pick the
-machines, and choose **Add with bb**. A chat opens with the request filled in.
-bb then follows the bundled [usage-custom-source skill](../skills/usage-custom-source/SKILL.md):
-it reads the agent's usage data, writes a small adapter on each machine, tests
-it, and adds it, using a built-in logo or the official one it finds. The agent
-then shows up in the dashboard and syncs every 15 minutes. Any bb chat works
-too: “Use the usage-custom-source skill to add Goose to Usage.”
+Track any other coding agent from **Settings → Coding agents → Add agent →
+Another agent** (or search for it and pick **Add “name”**). Enter its name,
+optionally upload a logo and say where it keeps usage logs, then choose **Set up
+with bb**. A chat opens with the request filled in, and bb follows the bundled
+[usage-custom-source skill](../skills/usage-custom-source/SKILL.md): it finds the
+agent's usage data on your connected machines, writes a small adapter on each,
+tests it, and adds it. Without an uploaded logo, bb uses a built-in or official
+one. Select the agent’s tile to change it later. **Check other machines** opens a setup chat for connected machines without an adapter. Machines individually paused through the CLI stay paused when you stop and resume tracking. Any bb chat works too: “Use the
+usage-custom-source skill to add Goose to Usage.”
 
 Adapters print usage numbers only (see the [adapter contract](../skills/usage-custom-source/references/adapter-contract.md)).
 Re-syncing replaces matching record IDs without double counting, and a failed update or disable keeps history.

@@ -15,8 +15,9 @@ description: Set up, test, or troubleshoot custom coding-agent usage tracking in
 3. **Machines**: the machines named in the request; otherwise every connected
    machine in `bb machine list --json`. Skip machines where the data doesn't exist
    and say which ones you skipped.
-4. **Logo**: known names (Cursor, Claude Code, …) match a built-in logo
-   automatically, so pass nothing. Otherwise, find the official square logo or favicon
+4. **Logo**: if the request says a logo was uploaded in Usage settings, pass
+   nothing; the upload is kept for that ID. Known names (Cursor, Claude Code, …)
+   match a built-in logo automatically, so pass nothing. Otherwise, find the official square logo or favicon
    on the product's own site or repository and pass its HTTPS URL as `--logo-url`.
    If you can't find one, skip it; the dashboard shows the name's initial.
 
@@ -40,7 +41,10 @@ Use the same ID, name and logo on every machine so the dashboard shows one agent
 
 ## Rules
 
-- Check built-in sources and `bb usage source list --json` first. Don't import
+- Built-in agents (Codex, Claude Code, OpenCode, Pi, Antigravity, Grok, Cursor,
+  GitHub Copilot, DeepSeek Harness, Devin, FX, Kilo Code, Prime Agent, Thaura)
+  don't need an adapter: tell the user to add them from Settings → Coding agents.
+- Check `bb usage source list --json` first. Don't import
   usage already tracked by another source, including copied log directories.
 - If the agent doesn't record token usage, stop and say what's missing. Never
   estimate tokens from text or emit made-up records.
