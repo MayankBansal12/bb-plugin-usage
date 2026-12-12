@@ -25,8 +25,20 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 
 ### Built-in agents
 
-**Settings → Coding agents** shows each tracked agent as a tile with its tokens
-from the last 30 days, or a sync problem. Hover a tile to remove it. **Add agent**
+**Settings → Coding agents** shows each tracked agent as a tile. When an agent
+has no tokens in the last 30 days, the tile says why (hover for details):
+
+| Tile says | Meaning |
+| --- | --- |
+| *N* tokens | Usage in the last 30 days |
+| Last used *date* | Older history, nothing in the last 30 days |
+| No usage yet | Its logs exist, but hold no token usage yet |
+| No logs found | Every connected machine was scanned and none has its logs |
+| Checking… | A connected machine hasn't been scanned yet |
+| *Machine* offline | No machine that runs it is connected |
+| Sync failed | A scan failed or was incomplete |
+| Plan limits | Cursor: limits only, shown with your subscriptions |
+ Hover a tile to remove it. **Add agent**
 opens a searchable catalog; one click starts tracking. Grok Build, OpenCode Go,
 and Cursor limits are read only while that agent is tracked.
 

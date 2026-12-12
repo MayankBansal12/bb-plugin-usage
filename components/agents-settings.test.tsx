@@ -10,12 +10,13 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
   useRealtime: () => {},
 }));
 
-const { AgentsSettings } = await import("./agents-settings");
+const { AgentsSettings, agentStatusText } = await import("./agents-settings");
+type SettingsAgent = import("./agents-settings").SettingsAgent;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const agent = (id: string, name: string, enabled: boolean, extra = {}) => ({
-  id, name, kind: "builtin", primary: enabled, description: `${name} sessions`, enabled,
-  tokens30d: 0, status: "waiting", error: null, failedMachines: [], ...extra,
+  id, name, kind: "builtin", primary: enabled, description: `${name} sessions`, source: `~/.${id}`, enabled,
+  tokens30d: 0, lastUsedDay: null, status: "checking", error: null, failedMachines: [], foundOn: [], missingOn: [], offlineOn: [], ...extra,
 });
 let agents: ReturnType<typeof agent>[];
 let root: Root | undefined;
@@ -57,6 +58,22 @@ async function mount() {
   root = createRoot(container);
   await act(async () => { root!.render(<AgentsSettings />); });
 }
+
+describe("agent status text", () => {
+  const fedora = { id: "f", name: "fedora" };
+  const laptop = { id: "l", name: "Laptop" };
+  it("tells apart every reason a tile shows no tokens", () => {
+    const text = (extra: object) => agentStatusText(agent("antigravity", "Antigravity", true, extra) as SettingsAgent);
+    expect(text({ status: "not-found", missingOn: [fedora] })).toEqual({
+      label: "No logs on fedora", hint: "Looked for ~/.antigravity on fedora. Remove Antigravity if you don't use it.",
+    });
+    expect(text({ status: "not-found", missingOn: [fedora, laptop] }).label).toBe("No logs found");
+    expect(text({ status: "no-usage", foundOn: [laptop] }).hint).toBe("Found ~/.antigravity on Laptop, but it holds no token usage yet.");
+    expect(text({ status: "idle", lastUsedDay: "2020-11-02" }).label).toMatch(/^Last used .*2020/);
+    expect(text({ status: "checking" }).label).toBe("Checking…");
+    expect(text({ status: "offline", offlineOn: [fedora] }).hint).toBe("fedora is offline. Usage scans again when it reconnects.");
+  });
+});
 
 describe("coding agents settings", () => {
   it("shows tracked agents with their 30-day tokens and sync problems", async () => {

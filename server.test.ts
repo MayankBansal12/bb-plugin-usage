@@ -37,8 +37,8 @@ function localDay(ts: number): string {
 const SCAN_BEGIN = "__BB_USAGE_SCAN_BEGIN__";
 const SCAN_END = "__BB_USAGE_SCAN_END__";
 
-function fakeHostScanOutput(agentId: string, rows: Array<Record<string, unknown>>) {
-  const scan = { agentId, fileCount: 1, changedFileCount: 1, reusedFileCount: 0, failureCount: 0, error: null, rows };
+function fakeHostScanOutput(agentId: string, rows: Array<Record<string, unknown>>, fileCount = 1) {
+  const scan = { agentId, fileCount, changedFileCount: 1, reusedFileCount: 0, failureCount: 0, error: null, rows };
   const encoded = gzipSync(Buffer.from(JSON.stringify(scan))).toString("base64");
   return `${SCAN_BEGIN}\n${encoded}\n${SCAN_END}\n`;
 }
@@ -250,10 +250,11 @@ describe("tracked agents", () => {
     let handlers: {
       sync: () => unknown;
       dashboard: () => Promise<{ sync: { running: boolean } }>;
-      agents: () => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string }> }>;
+      agents: () => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string; lastUsedDay: string | null; missingOn: unknown[] }> }>;
       setAgentTracked: (input: { id: string; enabled: boolean }) => unknown;
     } | undefined;
-    const worker = hostWorker((command) => fakeHostScanOutput(agentIdFromCommand(command) ?? "unknown", []));
+    // No logs anywhere: every scan reports zero files.
+    const worker = hostWorker((command) => fakeHostScanOutput(agentIdFromCommand(command) ?? "unknown", [], 0));
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
       cli: { register: vi.fn() },
@@ -294,6 +295,10 @@ describe("tracked agents", () => {
       await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
       // OpenCode and Cursor are read through their own commands and provider limits.
       expect(scanned(worker)).toEqual(["antigravity", "claude", "codex", "grok", "pi"]);
+      // Every scan came back empty: no logs on this machine, which differs from logs without usage.
+      const agents = (await handlers().agents()).agents;
+      expect(agents.find(agent => agent.id === "antigravity")).toMatchObject({ status: "not-found", missingOn: [{ id: "host-1", name: "Machine" }] });
+      expect(agents.find(agent => agent.id === "cursor")?.status).toBe("limits");
     } finally { db.close(); }
   });
 
@@ -311,7 +316,7 @@ describe("tracked agents", () => {
       const { agents } = await handlers().agents();
       expect(agents.filter(agent => agent.enabled).map(agent => agent.id))
         .toEqual(["codex", "claude", "opencode", "pi", "antigravity", "grok", "cursor", "kilocode"]);
-      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 0, status: "waiting" });
+      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 0, status: "idle", lastUsedDay: "2026-01-01" });
     } finally { db.close(); }
   });
 

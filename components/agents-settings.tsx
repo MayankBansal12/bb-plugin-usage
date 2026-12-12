@@ -137,25 +137,72 @@ function AgentMark({ agent, className }: { agent: Pick<SettingsAgent, "id" | "na
   );
 }
 
+const machineList = (machines: Array<{ name: string }>) => {
+  const names = machines.map(machine => machine.name);
+  return names.length <= 2 ? names.join(" and ") : `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
+};
+const formatDay = (day: string) => {
+  const date = new Date(`${day}T00:00:00Z`);
+  const sameYear = date.getUTCFullYear() === new Date().getFullYear();
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }), timeZone: "UTC" });
+};
+
+// The tile's short status, plus a sentence that explains it on hover. A zero
+// token count has several causes, and each gets its own words.
+export function agentStatusText(agent: SettingsAgent): { label: string; hint: string | null } {
+  const custom = agent.kind === "custom";
+  switch (agent.status) {
+    case "tracking":
+      return { label: `${compact.format(agent.tokens30d)} tokens`, hint: "Tokens in the last 30 days." };
+    case "idle":
+      return { label: agent.lastUsedDay ? `Last used ${formatDay(agent.lastUsedDay)}` : "No recent usage", hint: "No usage in the last 30 days." };
+    case "no-usage":
+      return {
+        label: "No usage yet",
+        hint: custom
+          ? `Connected on ${machineList(agent.foundOn)}, but its adapter hasn't reported any usage yet.`
+          : `Found ${agent.source} on ${machineList(agent.foundOn)}, but it holds no token usage yet.`,
+      };
+    case "not-found":
+      return {
+        label: agent.missingOn.length === 1 ? `No logs on ${agent.missingOn[0]!.name}` : "No logs found",
+        hint: `Looked for ${agent.source} on ${machineList(agent.missingOn)}. Remove ${agent.name} if you don't use it.`,
+      };
+    case "checking":
+      return { label: "Checking…", hint: "Looking for its logs on your machines." };
+    case "offline":
+      return {
+        label: agent.offlineOn.length === 1 ? `${agent.offlineOn[0]!.name} offline` : "Machines offline",
+        hint: `${machineList(agent.offlineOn)} ${agent.offlineOn.length === 1 ? "is" : "are"} offline. Usage scans again when ${agent.offlineOn.length === 1 ? "it reconnects" : "they reconnect"}.`,
+      };
+    case "failed": {
+      const where = agent.failedMachines.length ? `Failed on ${machineList(agent.failedMachines)}` : "";
+      return { label: "Sync failed", hint: [where, agent.error].filter(Boolean).join(": ") || null };
+    }
+    case "limits":
+      return { label: "Plan limits", hint: `${agent.name} has no local usage logs. Its plan limits show with your subscriptions.` };
+  }
+}
+
 function AgentTile({ agent, onRemove, onChangeLogo, onFix }: {
   agent: SettingsAgent;
   onRemove: () => void;
   onChangeLogo?: () => void;
   onFix?: () => void;
 }) {
-  const failedOn = agent.failedMachines.map(machine => machine.name).join(", ");
-  const status: ReactNode = agent.status === "failed" ? (
-    <span className="flex min-w-0 items-center gap-1.5 text-destructive"
-      title={[failedOn && `Failed on ${failedOn}`, agent.error].filter(Boolean).join(": ") || undefined}>
-      <span className="size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
-      <span className="truncate">Sync failed</span>
+  const text = agentStatusText(agent);
+  const dot = agent.status === "failed" ? "bg-destructive" : agent.status === "offline" ? "bg-amber-500"
+    : agent.status === "checking" ? "animate-pulse bg-muted-foreground" : null;
+  const status: ReactNode = (
+    <span className={cn("flex min-w-0 items-center gap-1.5", agent.status === "failed" && "text-destructive")} title={text.hint ?? undefined}>
+      {dot ? <span className={cn("size-1.5 shrink-0 rounded-full", dot)} aria-hidden="true" /> : null}
+      <span className="truncate">{text.label}</span>
+      {text.hint ? <span className="sr-only">. {text.hint}</span> : null}
     </span>
-  ) : agent.status === "tracking" ? `${compact.format(agent.tokens30d)} tokens`
-    : agent.status === "limits" ? "Plan limits"
-    : "Waiting for usage";
+  );
   return (
     <li className="group relative flex min-h-[3.75rem] items-center gap-3 rounded-lg border border-border/70 bg-card/30 px-3 py-2.5">
-      <AgentMark agent={agent} />
+      <AgentMark agent={agent} className={agent.status === "not-found" ? "opacity-50 grayscale" : undefined} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate font-medium leading-5">{agent.name}</span>
         <span className="flex min-w-0 items-center gap-2 text-xs leading-4 text-muted-foreground">

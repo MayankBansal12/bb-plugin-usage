@@ -28,6 +28,7 @@ import { createCustomSources, customSourcesMigration, customSourceLogoMigration 
 import { customSourcesCli } from "./lib/custom-sources-cli";
 import { customAgentId, customSourceKey } from "./lib/custom-usage";
 import { customId } from "./lib/custom-usage-contract";
+import { summarizeAgentStatus } from "./lib/agent-status";
 import { BUILTIN_AGENTS, isBuiltinAgentId, setAgentTracked, trackedAgentIds, trackedAgentsMigration, type BuiltinAgentId } from "./lib/agent-templates";
 
 const usageRecordSchema = z.object({
@@ -39,11 +40,13 @@ const usageRecordSchema = z.object({
   cacheWriteTokens: z.number().int(), uncachedInputTokens: z.number().int(), outputTokens: z.number().int(),
 });
 const filterOptionSchema = z.object({ id: z.string(), name: z.string(), status: z.string().optional(), logoUrl: z.string().optional() });
+const machineRefSchema = z.object({ id: z.string(), name: z.string() });
 const settingsAgentSchema = z.object({
   id: z.string(), name: z.string(), kind: z.enum(["builtin", "custom"]), primary: z.boolean(),
-  description: z.string(), enabled: z.boolean(), tokens30d: z.number(),
-  status: z.enum(["tracking", "waiting", "failed", "limits"]), error: z.string().nullable(),
-  failedMachines: z.array(z.object({ id: z.string(), name: z.string() })), logoUrl: z.string().optional(),
+  description: z.string(), source: z.string(), enabled: z.boolean(), tokens30d: z.number(), lastUsedDay: z.string().nullable(),
+  status: z.enum(["tracking", "idle", "no-usage", "not-found", "checking", "offline", "failed", "limits"]), error: z.string().nullable(),
+  failedMachines: z.array(machineRefSchema), foundOn: z.array(machineRefSchema), missingOn: z.array(machineRefSchema),
+  offlineOn: z.array(machineRefSchema), logoUrl: z.string().optional(),
 });
 const sourceStateSchema = z.object({
   machineId: z.string(), agentId: z.string(), status: z.string(), lastAttemptAt: z.string().nullable(),
@@ -583,7 +586,8 @@ async function syncJsonAgent(
     reconcileSources(db, machine.id, agentId, generation);
 
     const recordCount = countForMachine(db, machine.id, agentId);
-    const status = !complete ? "partial" : recordCount > 0 ? "ready" : "no-data";
+    // "not-found": the scan finished but this machine has no logs for the agent.
+    const status = !complete ? "partial" : recordCount > 0 ? "ready" : scan.fileCount === 0 ? "not-found" : "no-data";
     const error = scan.failureCount > 0
       ? `${scan.failureCount} source problem${scan.failureCount === 1 ? "" : "s"} prevented a complete scan${scan.error ? `: ${scan.error}` : "."}`
       : null;
@@ -647,7 +651,8 @@ export async function syncDevin(
 
     const complete = scan.failureCount === 0;
     const recordCount = countForMachine(db, machine.id, agentId);
-    const status = !complete ? "partial" : recordCount > 0 ? "ready" : "no-data";
+    // "not-found": the scan finished but this machine has no logs for the agent.
+    const status = !complete ? "partial" : recordCount > 0 ? "ready" : scan.fileCount === 0 ? "not-found" : "no-data";
     const error = scan.failureCount > 0
       ? `${scan.failureCount} source problem${scan.failureCount === 1 ? "" : "s"} prevented a complete scan${scan.error ? `: ${scan.error}` : "."}`
       : null;
@@ -711,7 +716,8 @@ export async function syncKilocode(
 
     const complete = scan.failureCount === 0;
     const recordCount = countForMachine(db, machine.id, agentId);
-    const status = !complete ? "partial" : recordCount > 0 ? "ready" : "no-data";
+    // "not-found": the scan finished but this machine has no logs for the agent.
+    const status = !complete ? "partial" : recordCount > 0 ? "ready" : scan.fileCount === 0 ? "not-found" : "no-data";
     const error = scan.failureCount > 0
       ? `${scan.failureCount} source problem${scan.failureCount === 1 ? "" : "s"} prevented a complete scan${scan.error ? `: ${scan.error}` : "."}`
       : null;
@@ -1253,38 +1259,40 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     async agents() {
-      let connected: Set<string> | null = null;
+      let hosts: Array<{ id: string; name: string; connected: boolean }> | null = null;
       try {
-        connected = new Set((await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
-          .filter(host => host.status === "connected").map(host => host.id));
-      } catch { /* Without a machine list, report failures from every machine. */ }
+        hosts = (await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
+          .map(host => ({ id: host.id, name: host.name, connected: host.status === "connected" }));
+      } catch { /* Fall back to the machines the database knows. */ }
       const enabled = trackedAgentIds(db);
       const bucket = "CASE WHEN provider_id LIKE 'codex-%' THEN 'codex' ELSE provider_id END";
-      const tokens = new Map((db.prepare(`SELECT ${bucket} id, SUM(processed_tokens) tokens FROM usage_events
-        WHERE day >= ? GROUP BY 1`).all(historyStartDay(30)) as Array<{ id: string; tokens: number }>).map(row => [row.id, row.tokens]));
-      const failures = new Map<string, Array<{ id: string; name: string; error: string | null }>>();
-      for (const row of db.prepare(`SELECT s.provider_id id, s.machine_id machineId, s.error,
-          COALESCE((SELECT MAX(machine_name) FROM usage_sources u WHERE u.machine_id=s.machine_id),
-            (SELECT MAX(machine_name) FROM custom_usage_sources c WHERE c.machine_id=s.machine_id), s.machine_id) machineName
-        FROM usage_sync_state s WHERE s.status IN ('unavailable','partial')`).all() as Array<{ id: string; machineId: string; machineName: string; error: string | null }>) {
-        if (connected && !connected.has(row.machineId)) continue;
-        failures.set(row.id, [...failures.get(row.id) ?? [], { id: row.machineId, name: row.machineName, error: row.error }]);
+      const usage = new Map((db.prepare(`SELECT ${bucket} id, SUM(CASE WHEN day >= ? THEN processed_tokens ELSE 0 END) tokens,
+        MAX(day) lastDay FROM usage_events GROUP BY 1`).all(historyStartDay(30)) as Array<{ id: string; tokens: number; lastDay: string }>)
+        .map(row => [row.id, row]));
+      const states = new Map<string, Array<{ machineId: string; status: string; error: string | null }>>();
+      for (const row of db.prepare("SELECT provider_id id, machine_id machineId, status, error FROM usage_sync_state")
+        .all() as Array<{ id: string; machineId: string; status: string; error: string | null }>) {
+        states.set(row.id, [...states.get(row.id) ?? [], row]);
       }
-      const status = (id: string, on: boolean) => {
-        const failed = on ? failures.get(id) ?? [] : [];
-        return {
-          tokens30d: tokens.get(id) ?? 0,
-          status: failed.length > 0 ? "failed" as const : (tokens.get(id) ?? 0) > 0 ? "tracking" as const : "waiting" as const,
-          error: failed[0]?.error ?? null,
-          failedMachines: failed.map(({ id, name }) => ({ id, name })),
-        };
+      const knownNames = new Map((db.prepare(`SELECT machine_id id, MAX(machine_name) name FROM usage_sources GROUP BY 1
+        UNION ALL SELECT machine_id, MAX(machine_name) FROM custom_usage_sources GROUP BY 1`).all() as Array<{ id: string; name: string }>)
+        .map(row => [row.id, row.name]));
+      // Without a live machine list, treat every machine with a recorded scan as reachable.
+      const allMachines = hosts ?? [...new Set([...states.values()].flat().map(state => state.machineId))]
+        .map(id => ({ id, name: knownNames.get(id) ?? id, connected: true }));
+      const describe = (id: string, on: boolean, machines: typeof allMachines, limitsOnly = false) => {
+        const history = usage.get(id);
+        const summary = summarizeAgentStatus({
+          tokens30d: history?.tokens ?? 0, hasHistory: Boolean(history), limitsOnly,
+          machines, states: on ? states.get(id) ?? [] : [],
+        });
+        return { ...summary, tokens30d: history?.tokens ?? 0, lastUsedDay: history?.lastDay ?? null };
       };
       const builtins = BUILTIN_AGENTS.map(agent => {
         const on = enabled.has(agent.id);
-        const state = status(agent.id, on);
         return {
           id: agent.id, name: agent.name, kind: "builtin" as const, primary: agent.primary, description: agent.description,
-          enabled: on, ...state, status: agent.id === "cursor" && state.status !== "failed" ? "limits" as const : state.status,
+          source: agent.source, enabled: on, ...describe(agent.id, on, allMachines, agent.id === "cursor"),
         };
       });
       const sources = customSources.list();
@@ -1294,10 +1302,15 @@ export default async function plugin(bb: BbPluginApi) {
         const id = `custom-${slug}`;
         const on = rows.some(source => source.enabled);
         const logoUrl = logos.get(id);
+        // A custom agent only runs where its adapter is registered.
+        const machines = rows.filter(row => row.enabled || !on).map(row => {
+          const host = hosts?.find(host => host.id === row.machineId);
+          return { id: row.machineId, name: host?.name ?? row.machineName, connected: hosts ? Boolean(host?.connected) : true };
+        });
         return {
           id, name: rows[0]!.name, kind: "custom" as const, primary: false,
           description: rows.length === 1 ? `Custom · ${rows[0]!.machineName}` : `Custom · ${rows.length} machines`,
-          enabled: on, ...status(id, on), ...(logoUrl ? { logoUrl } : {}),
+          source: "its usage adapter", enabled: on, ...describe(id, on, machines), ...(logoUrl ? { logoUrl } : {}),
         };
       }).sort((a, b) => a.name.localeCompare(b.name));
       return { agents: [...builtins, ...custom] };
