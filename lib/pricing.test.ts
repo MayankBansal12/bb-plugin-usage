@@ -58,7 +58,7 @@ const proxyFixture = {
   google: catalogProvider({ "gemini-3.8-flash": { input: 0.3, output: 2.5 } }, "Google"),
   deepseek: catalogProvider({ "deepseek-flash": { input: 0.14, output: 0.28 } }, "DeepSeek"),
   xai: catalogProvider({ "grok-4.6": { input: 3, output: 15 } }, "xAI"),
-  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 } }, "Alibaba"),
+  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 }, "qwen4-35b-a3b": { input: 2.4, output: 9.6 } }, "Alibaba"),
   "kimi-for-coding": catalogProvider({ k3: { input: 0.6, output: 2.5 } }, "Kimi for Coding"),
   "reseller-a": catalogProvider({ "exclusive-model": { input: 9, output: 9 }, "shared-model": { input: 9, output: 9 } }),
   "reseller-b": catalogProvider({ "shared-model": { input: 8, output: 8 } }),
@@ -93,6 +93,28 @@ describe("proxy provider fallback", () => {
     expect(resolvePricing("cliproxy", "k3-expires-on-2026-10-01")).toMatchObject({ modelProviderId: "kimi-for-coding", price: { input: 0.6 } });
     // -max is part of the real model name here, not an effort marker.
     expect(resolvePricing("cliproxy", "qwen3.8-max")).toMatchObject({ modelProviderId: "alibaba", price: { input: 2.4, output: 9.6 } });
+  });
+
+  it.each(["local", "alibaba"])("prices only the known Qwen builds reported by %s", (provider) => {
+    setPricingCatalog(proxyFixture, "test");
+    for (const model of ["dealignai-qwen4-35b-a3b", "qwen4-35b-a3b-dealignai", "qwen4-35b-a3b-unbound", "qwen4-35b-a3b-custom-qwen4-35b-abliterated"]) {
+      expect(resolvePricing(provider, model)).toMatchObject({
+        modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 },
+      });
+    }
+    expect(priceFor(provider, "qwen4-35b-a3b-mini")).toBeNull();
+    expect(priceFor(provider, "qwen4-35b-a3b-unbound-HIGH")).toBeNull();
+  });
+
+  it("keeps exact build rates and requires an Alibaba base rate for the fallback", () => {
+    const model = "dealignai-qwen4-35b-a3b";
+    const models = { ...proxyFixture.alibaba.models, ...catalogProvider({ [model]: { input: 0, output: 0 } }).models };
+    setPricingCatalog({ ...proxyFixture, alibaba: { models } }, "exact");
+    expect(resolvePricing("alibaba", model)).toMatchObject({ status: "models-dev-exact", price: { input: 0 } });
+    expect(priceFor("local", model)?.input).toBe(0);
+    expect(priceFor("openai", model)).toBeNull();
+    setPricingCatalog({ alibaba: catalogProvider({}) }, "missing");
+    expect(priceFor("local", model)).toBeNull();
   });
 
   it("falls back to a globally unique match outside first-party vendors", () => {

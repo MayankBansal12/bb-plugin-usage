@@ -164,11 +164,27 @@ function uniqueCatalogMatch(modelIds: string[]): PricingResult | null {
   return null;
 }
 
+// Only these reported builds use the upstream API rate. Arbitrary suffixes
+// like "-mini" can identify separately priced models.
+const qwen4Builds = new Set([
+  "dealignai-qwen4-35b-a3b",
+  "qwen4-35b-a3b-dealignai",
+  "qwen4-35b-a3b-unbound",
+  "qwen4-35b-a3b-custom-qwen4-35b-abliterated",
+]);
+
 export function resolvePricing(rawProviderId: string, model: string): PricingResult {
   const key = JSON.stringify([rawProviderId, model]);
   const cached = pricingCache.get(key);
   if (cached) return cached;
-  const result = lookupPricing(rawProviderId, model);
+  let result = lookupPricing(rawProviderId, model);
+  if (result.status === "unknown" && qwen4Builds.has(model.trim().toLowerCase())) {
+    const { alibaba, local } = activeProviders();
+    if (alibaba && (result.modelProviderId === "alibaba" || (result.modelProviderId === "local" && !local))) {
+      const base = matchWithinProvider("alibaba", alibaba, "qwen4-35b-a3b");
+      if (base) result = { ...base, status: "models-dev-alias" };
+    }
+  }
   // Bound memory even when adapters report many distinct or unknown models.
   if (pricingCache.size >= 1000) pricingCache.delete(pricingCache.keys().next().value!);
   pricingCache.set(key, result);
