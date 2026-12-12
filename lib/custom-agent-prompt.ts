@@ -5,13 +5,15 @@ export type PromptMachine = { id: string; name: string };
 
 const oneLine = (value: string, max: number) => value.replace(/\s+/g, " ").trim().slice(0, max);
 
-export function addCustomAgentPrompt(input: { id: string; name: string; path: string; logoUploaded: boolean }): string {
+export function addCustomAgentPrompt(input: { id: string; name: string; path: string; logoUploaded: boolean; machines?: PromptMachine[] }): string {
   const name = oneLine(input.name, 80) || "my coding agent";
   const path = input.path.replace(/[\r\n]+/g, " ").trim().slice(0, 500);
   return [
     `Use the usage-custom-source skill to add the coding agent "${name}" to Usage with the ID ${input.id}.`,
     `- Usage data: ${path || "not given, find where it stores its sessions or usage logs"}`,
-    "- Machines: every connected machine where it has usage data",
+    input.machines?.length
+      ? `- Machines: only ${input.machines.map(machine => `${oneLine(machine.name, 120)} (${machine.id})`).join(", ")} where usage data exists. Keep other adapters unchanged.`
+      : "- Machines: every connected machine where it has usage data",
     input.logoUploaded
       ? "- Logo: already uploaded in Usage settings, so don't pass --logo-url"
       : "- Logo: use the matching built-in logo, or find the official one",

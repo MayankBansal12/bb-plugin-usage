@@ -170,6 +170,26 @@ describe("custom source CLI and real storage", () => {
     await h.handlers().setAgentTracked({ id: "custom-example", enabled: true });
     await vi.waitFor(async () => expect((await custom())[0]).toMatchObject({ enabled: true, status: "tracking" }));
   });
+  it("keeps a machine paused when the whole agent is stopped and resumed", async () => {
+    const h = await setup();
+    await h.add();
+    const first = (await h.settings()).agents.find((agent: { id: string }) => agent.id === "custom-example");
+    expect(first.machines).toMatchObject([{ id: "host-1", status: "ready", tokens30d: 120, lastSuccessAt: expect.any(String) }]);
+    expect(first.newMachines).toEqual([{ id: "host-2", name: "Desktop" }]);
+    await h.add([], "host-2");
+    await h.run("disable", [], "example", "host-2");
+    const toggle = (enabled: boolean) => h.handlers().setAgentTracked({ id: "custom-example", enabled });
+    await toggle(false);
+    expect((await h.dashboard()).agents).toContainEqual(expect.objectContaining({ id: "custom-example", status: "stopped" }));
+    expect((await h.dashboard()).records).toHaveLength(2);
+    await h.restart();
+    h.collect.mockClear();
+    await toggle(true);
+    await vi.waitFor(() => expect(h.collect).toHaveBeenCalledTimes(1));
+    expect(h.collect.mock.calls[0][2].hostId).toBe("host-1");
+    expect((await h.run("list")).data).toContainEqual(expect.objectContaining({ machineId: "host-2", enabled: false }));
+  });
+
   it("preserves per-request cost precision through storage, aggregation and repricing", async () => {
     const h = await setup();
     h.setOutput(Array.from({ length: 10_000 }, (_, i) => JSON.stringify(event({

@@ -208,7 +208,7 @@ describe("Freebuff retirement upgrade", () => {
               db.prepare("INSERT INTO usage_event_sources VALUES ('legacy-freebuff', 'legacy-source')").run();
             }
             historyBefore = history();
-            activeStatesBefore = activeStates();
+            activeStatesBefore = activeStates().map(row => ({ ...row as object, missing_scans: 0 }));
           }
           for (const statement of statements.slice(appliedMigrations)) db.exec(statement);
           appliedMigrations = statements.length;
@@ -235,7 +235,7 @@ describe("Freebuff retirement upgrade", () => {
         expect(dashboard.records).toHaveLength(withHistory ? 1 : 0);
         if (withHistory) {
           expect(dashboard.records[0]).toMatchObject({ agentId: "freebuff", costUsd: 0.0042, processedTokens: 1950 });
-          expect(dashboard.agents).toContainEqual({ id: "freebuff", name: "Freebuff" });
+          expect(dashboard.agents).toContainEqual({ id: "freebuff", name: "Freebuff", status: "stopped" });
         }
       }
     } finally {
@@ -250,7 +250,9 @@ describe("tracked agents", () => {
     let handlers: {
       sync: () => unknown;
       dashboard: () => Promise<{ sync: { running: boolean } }>;
-      agents: () => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string; lastUsedDay: string | null; missingOn: unknown[] }> }>;
+      discoverAgents: () => Promise<string[]>;
+      syncAgent: (input: { id: string }) => unknown;
+      agents: (input?: { start: string; end: string }) => Promise<{ agents: Array<{ id: string; enabled: boolean; tokens30d: number; status: string; lastUsedDay: string | null; missingOn: unknown[] }> }>;
       setAgentTracked: (input: { id: string; enabled: boolean }) => unknown;
     } | undefined;
     // No logs anywhere: every scan reports zero files.
@@ -299,6 +301,13 @@ describe("tracked agents", () => {
       const agents = (await handlers().agents()).agents;
       expect(agents.find(agent => agent.id === "antigravity")).toMatchObject({ status: "not-found", missingOn: [{ id: "host-1", name: "Machine" }] });
       expect(agents.find(agent => agent.id === "cursor")?.status).toBe("limits");
+      expect(agents.find(agent => agent.id === "antigravity")).toMatchObject({ suggestStop: false });
+      for (let i = 0; i < 2; i++) {
+        handlers().sync();
+        await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      }
+      expect((await handlers().agents()).agents.find(agent => agent.id === "antigravity"))
+        .toMatchObject({ enabled: true, suggestStop: true });
     } finally { db.close(); }
   });
 
@@ -320,6 +329,46 @@ describe("tracked agents", () => {
     } finally { db.close(); }
   });
 
+  it("uses both boundaries of the viewer’s 30-day window, including Codex profiles", async () => {
+    const { db, bb, handlers } = boot();
+    try {
+      await plugin(bb);
+      const insert = db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
+        cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens)
+        VALUES (?, ?, ?, 'codex-work', 'Codex', 'm', 0, 0, ?, 0, 0, ?, 0)`);
+      for (const [day, tokens] of [["2026-11-12", 100], ["2026-11-13", 20], ["2026-12-12", 5], ["2026-12-13", 1000]]) {
+        insert.run(day, day, day, tokens, tokens);
+      }
+      const { agents } = await handlers().agents({ start: "2026-11-13", end: "2026-12-12" });
+      expect(agents.find(agent => agent.id === "codex")).toMatchObject({ tokens30d: 25, lastUsedDay: "2026-12-12" });
+    } finally { db.close(); }
+  });
+
+  it("excludes stopped agents from detection and never turns suggestions on", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      await handlers().setAgentTracked({ id: "fx", enabled: false });
+      worker.call.mockResolvedValueOnce(["fx", "copilot"] as never);
+      expect(await handlers().discoverAgents()).toEqual(["copilot"]);
+      expect(worker.call.mock.calls[0][1]).not.toContain("fx");
+      expect((await handlers().agents()).agents.find(agent => agent.id === "copilot")?.enabled).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it("coalesces targeted scans without marking the full dashboard synced", async () => {
+    const { db, bb, worker, handlers } = boot();
+    try {
+      await plugin(bb);
+      handlers().syncAgent({ id: "pi" });
+      handlers().syncAgent({ id: "pi" });
+      await vi.waitFor(() => expect(worker.commands).toHaveLength(1));
+      expect(scanned(worker)).toEqual(["pi"]);
+      expect(await handlers().dashboard()).toMatchObject({ lastSyncedAt: null });
+      expect(() => handlers().syncAgent({ id: "copilot" })).toThrow();
+    } finally { db.close(); }
+  });
+
   it("scans an agent once it is added and stops when it is removed", async () => {
     const { db, bb, worker, handlers } = boot();
     try {
@@ -328,7 +377,12 @@ describe("tracked agents", () => {
       handlers().setAgentTracked({ id: "codex", enabled: false });
       await vi.waitFor(() => expect(scanned(worker)).toContain("copilot"));
       await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
-      expect(scanned(worker)).toEqual(["antigravity", "claude", "copilot", "grok", "pi"]);
+      expect(scanned(worker)).toEqual(["copilot"]);
+      await handlers().setAgentTracked({ id: "copilot", enabled: false });
+      worker.commands.length = 0;
+      handlers().sync();
+      await vi.waitFor(async () => expect((await handlers().dashboard()).sync.running).toBe(false));
+      expect(scanned(worker)).toEqual(["antigravity", "claude", "grok", "pi"]);
       await expect(Promise.resolve().then(() => handlers().setAgentTracked({ id: "goose", enabled: true }))).rejects.toThrow(/Unknown agent/);
     } finally { db.close(); }
   });
@@ -357,7 +411,7 @@ describe("sync RPC", () => {
     await plugin(bb);
 
     expect(handlers?.sync()).toEqual({ ok: true });
-    expect(bb.sdk.hosts.list).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(bb.sdk.hosts.list).toHaveBeenCalledOnce());
   });
 
   it.each(["antigravity", "copilot", "kilocode"])("dispatches %s through syncAll and stores its usage", async (targetAgent) => {
@@ -1188,7 +1242,7 @@ describe("OpenCode query", () => {
       CREATE TABLE usage_event_sources (event_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (event_key, source_id));
       CREATE TABLE usage_sync_state (
         machine_id TEXT NOT NULL, provider_id TEXT NOT NULL, status TEXT NOT NULL, last_attempt_at TEXT,
-        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY (machine_id, provider_id)
+        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing_scans INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (machine_id, provider_id)
       );
       INSERT INTO usage_events (event_key) VALUES ('existing-event');
       INSERT INTO usage_sources (source_id, machine_id, machine_name, provider_id)
@@ -1224,7 +1278,7 @@ describe("OpenCode query", () => {
     expect(db.prepare("SELECT status, record_count recordCount, error FROM usage_sync_state").get()).toEqual({
       status: "skipped",
       recordCount: 1,
-      error: "OpenCode CLI is not installed; hosted OpenCode Go usage is already collected via Prime Agent sessions.",
+      error: "OpenCode CLI is not installed on this machine.",
     });
     expect(info).toHaveBeenCalledWith("Machine/opencode: skipped (no local OpenCode CLI)");
 
@@ -1316,7 +1370,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
       CREATE TABLE usage_event_sources (event_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (event_key, source_id));
       CREATE TABLE usage_sync_state (
         machine_id TEXT NOT NULL, provider_id TEXT NOT NULL, status TEXT NOT NULL, last_attempt_at TEXT,
-        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY (machine_id, provider_id)
+        last_success_at TEXT, record_count INTEGER NOT NULL DEFAULT 0, error TEXT, missing_scans INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (machine_id, provider_id)
       );
     `);
     return db;

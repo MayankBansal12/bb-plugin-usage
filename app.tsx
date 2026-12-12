@@ -1,3 +1,4 @@
+import { rangeDays } from "./lib/usage-days";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import * as pluginApp from "@get-bb/plugin-sdk/app";
@@ -262,16 +263,6 @@ function formatDay(day: string, includeYear = false) {
     ...(includeYear ? { year: "numeric" } : {}),
     timeZone: "UTC",
   }).format(parseDay(day));
-}
-
-function rangeDays(range: Range) {
-  const today = new Date();
-  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  return Array.from({ length: range }, (_, index) => {
-    const day = new Date(end);
-    day.setDate(end.getDate() - range + index + 1);
-    return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
-  });
 }
 
 function niceMaximum(value: number) {
@@ -901,6 +892,7 @@ function UsageDashboard() {
   // Set when a reset page opens; null pool id means only local limits apply.
   const refreshAfterReset = useRef<{ poolAccountId: string | null } | null>(null);
   const { range, machine, showUsageLimits } = useUsageToolbar();
+  const [trackedOnly, setTrackedOnly] = useState(false);
   const [chartGroup, setChartGroup] = useState<DimensionMode>("agent");
   const [chartMode, setChartMode] = useState<MetricMode>("tokens");
   const [breakdownSort, setBreakdownSort] = useState<UsageSort>({ metric: "tokens", direction: "descending" });
@@ -1029,6 +1021,8 @@ function UsageDashboard() {
     return () => window.clearTimeout(timer);
   }, [data, load]);
 
+  const stopped = useMemo(() => new Set(data?.agents.filter(agent => agent.status === "stopped").map(agent => agent.id)), [data]);
+  const hasStoppedHistory = data?.records.some(row => stopped.has(row.agentId));
   const rows = useMemo(() => {
     if (!data) return [];
     const days = rangeDays(range);
@@ -1038,9 +1032,9 @@ function UsageDashboard() {
     // only has buckets for `days` -- silently drops them.
     const [cutoffDay, latestDay] = [days[0], days[days.length - 1]];
     return data.records.filter((row) =>
-      row.day >= cutoffDay && row.day <= latestDay
+      (!trackedOnly || !stopped.has(row.agentId)) && row.day >= cutoffDay && row.day <= latestDay
       && (machine === "all" || row.machineId === machine));
-  }, [data, machine, range]);
+  }, [data, machine, range, trackedOnly, stopped]);
 
   const totals = useMemo(() => rows.reduce((sum, row) => ({
     cost: sum.cost + row.costUsd,
@@ -1159,7 +1153,7 @@ function UsageDashboard() {
 
   const days = useMemo(() => rangeDays(range), [range]);
 
-  useEffect(() => setBreakdownPage(1), [breakdownMode, machine, range]);
+  useEffect(() => setBreakdownPage(1), [breakdownMode, machine, range, trackedOnly]);
 
   useEffect(() => {
     const element = mainRef.current;
@@ -1273,6 +1267,13 @@ function UsageDashboard() {
           />
         )}
 
+        {hasStoppedHistory && (
+          <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+            <input type="checkbox" checked={trackedOnly} onChange={event => setTrackedOnly(event.target.checked)} />
+            Show only tracked agents
+          </label>
+        )}
+
         {rows.length === 0 ? (
           <div
             className="flex flex-1 flex-col items-center justify-center text-center"
@@ -1286,7 +1287,7 @@ function UsageDashboard() {
               />
             </div>
             <div className="mt-4 text-sm font-medium">{emptyView.title}</div>
-            <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">{emptyView.description}</p>
+            <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">{trackedOnly && hasStoppedHistory ? "Try including stopped agents or changing the date range." : emptyView.description}</p>
           </div>
         ) : (
           <>

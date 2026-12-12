@@ -26,7 +26,10 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 ### Built-in agents
 
 **Settings → Coding agents** shows each tracked agent as a tile. When an agent
-has no tokens in the last 30 days, the tile says why (hover for details):
+has no tokens in the last 30 days, the tile explains why. Select a tile to
+see the source, token counts, last successful check and errors by machine.
+**Check again** scans just this agent. The date range uses the same 30 calendar
+days as the dashboard, ending today in your time zone.
 
 | Tile says | Meaning |
 | --- | --- |
@@ -34,13 +37,23 @@ has no tokens in the last 30 days, the tile says why (hover for details):
 | Last used *date* | Older history, nothing in the last 30 days |
 | No usage yet | Its logs exist, but hold no token usage yet |
 | No logs found | Every connected machine was scanned and none has its logs |
+| OpenCode CLI missing | The CLI is unavailable, so the database could not be checked |
 | Checking… | A connected machine hasn't been scanned yet |
 | *Machine* offline | No machine that runs it is connected |
-| Sync failed | A scan failed or was incomplete |
+| Sync failed | A scan failed or was incomplete. With recent usage, the count stays visible alongside Partial |
 | Plan limits | Cursor: limits only, shown with your subscriptions |
- Hover a tile to remove it. **Add agent**
-opens a searchable catalog; one click starts tracking. Grok Build, OpenCode Go,
-and Cursor limits are read only while that agent is tracked.
+
+**Add agent** checks connected hosts for known files and directories in the
+default locations of catalog agents. These checks only read file metadata.
+A detected agent stays off until you add it. Manually stopped agents are
+excluded from discovery and remain available in the catalog. Adding an agent
+checks it right away. Cursor only provides subscription limits.
+
+**Stop tracking** keeps your history. Use **Undo** to resume or add the agent
+again later. After three consecutive checks find no logs on any machine, the
+details panel suggests stopping. Tracking never stops automatically. Use
+**Show only tracked agents** on the dashboard to exclude stopped agents from
+charts and totals for the current view.
 
 ### Custom coding agents
 
@@ -51,7 +64,7 @@ with bb**. A chat opens with the request filled in, and bb follows the bundled
 [usage-custom-source skill](../skills/usage-custom-source/SKILL.md): it finds the
 agent's usage data on your connected machines, writes a small adapter on each,
 tests it, and adds it. Without an uploaded logo, bb uses a built-in or official
-one; hover the agent's tile to change it later. Any bb chat works too: “Use the
+one. Select the agent’s tile to change it later. **Check other machines** opens a setup chat for connected machines without an adapter. Machines individually paused through the CLI stay paused when you stop and resume tracking. Any bb chat works too: “Use the
 usage-custom-source skill to add Goose to Usage.”
 
 Adapters print usage numbers only (see the [adapter contract](../skills/usage-custom-source/references/adapter-contract.md)).

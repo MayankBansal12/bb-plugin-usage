@@ -14,8 +14,12 @@ describe("agent status", () => {
     expect(summarizeAgentStatus({ ...base, hasHistory: true, states: [state("laptop", "ready"), state("fedora", "not-found")] }).status).toBe("idle");
   });
   it("says the agent isn't installed when every machine was scanned and had no logs", () => {
-    const summary = summarizeAgentStatus({ ...base, states: [state("laptop", "not-found"), state("fedora", "skipped")] });
+    const summary = summarizeAgentStatus({ ...base, states: [state("laptop", "not-found"), state("fedora", "not-found")] });
     expect(summary).toMatchObject({ status: "not-found", missingOn: [{ id: "laptop" }, { id: "fedora" }], foundOn: [] });
+  });
+  it("does not infer an absent database from a missing CLI", () => {
+    expect(summarizeAgentStatus({ ...base, states: [state("laptop", "not-found"), state("fedora", "skipped")] }))
+      .toMatchObject({ status: "cli-missing", missingOn: [{ id: "laptop" }] });
   });
   it("says logs exist but hold no usage when any machine found them", () => {
     const summary = summarizeAgentStatus({ ...base, states: [state("laptop", "no-data"), state("fedora", "not-found")] });

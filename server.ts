@@ -1,3 +1,4 @@
+import { settingsWindow } from "./lib/usage-days";
 import { agentLogosMigration, customAgentLogos, isUploadedAgentLogo } from "./lib/agent-logo";
 import { grokLimitsCommand, grokLimitSnapshotSchema } from "./lib/grok-limits";
 import { createHash } from "node:crypto";
@@ -23,8 +24,8 @@ import { groupProviderLimits, type ProviderLimitSource } from "./lib/provider-li
 import { createAccountPoolLimitsLoader, mergeAccountPoolLimits } from "./lib/account-pool-limits";
 import { codexResetsCommand, parseCodexResetSnapshot, resetCreditsSchema } from "./lib/codex-resets";
 import type { UnifiedProviderLimit } from "./lib/provider-limits";
-import { HOST_COMMAND_OUTPUT_MAX_BYTES, usageHostContract } from "./lib/host-contract";
-import { createCustomSources, customSourcesMigration, customSourceLogoMigration } from "./lib/custom-sources";
+import { discoveryId, HOST_COMMAND_OUTPUT_MAX_BYTES, usageHostContract } from "./lib/host-contract";
+import { createCustomSources, customSourcesMigration, customSourceLogoMigration, customStopMigration } from "./lib/custom-sources";
 import { customSourcesCli } from "./lib/custom-sources-cli";
 import { customAgentId, customSourceKey } from "./lib/custom-usage";
 import { customId } from "./lib/custom-usage-contract";
@@ -44,8 +45,14 @@ const machineRefSchema = z.object({ id: z.string(), name: z.string() });
 const settingsAgentSchema = z.object({
   id: z.string(), name: z.string(), kind: z.enum(["builtin", "custom"]), primary: z.boolean(),
   description: z.string(), source: z.string(), enabled: z.boolean(), tokens30d: z.number(), lastUsedDay: z.string().nullable(),
-  status: z.enum(["tracking", "idle", "no-usage", "not-found", "checking", "offline", "failed", "limits"]), error: z.string().nullable(),
+  status: z.enum(["tracking", "idle", "no-usage", "not-found", "cli-missing", "checking", "offline", "failed", "limits"]), error: z.string().nullable(),
   failedMachines: z.array(machineRefSchema), foundOn: z.array(machineRefSchema), missingOn: z.array(machineRefSchema),
+  suggestStop: z.boolean(),
+  machines: z.array(machineRefSchema.extend({
+    status: z.string(), lastSuccessAt: z.string().nullable(), error: z.string().nullable(), tokens30d: z.number(),
+  })),
+  newMachines: z.array(machineRefSchema),
+  refreshing: z.boolean(), refreshError: z.string().nullable(),
   offlineOn: z.array(machineRefSchema), logoUrl: z.string().optional(),
 });
 const sourceStateSchema = z.object({
@@ -89,10 +96,12 @@ export const rpcContract = defineRpcContract({
     limits: z.array(providerLimitSchema), accountPoolError: z.string().nullable(),
   }) },
   sync: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
-  agents: { input: z.null(), output: z.object({ agents: z.array(settingsAgentSchema) }) },
+  discoverAgents: { input: z.null(), output: z.array(discoveryId) },
+  syncAgent: { input: z.object({ id: z.string().min(1).max(60) }), output: z.object({ ok: z.literal(true) }) },
+  agents: { input: z.object({ start: z.iso.date(), end: z.iso.date() }).nullable(), output: z.object({ agents: z.array(settingsAgentSchema) }) },
   setAgentTracked: { input: z.object({ id: z.string().min(1).max(60), enabled: z.boolean() }).strict(), output: z.object({ ok: z.literal(true) }) },
   setAgentLogo: { input: z.object({
-    id: customId, logo: z.string().refine(value => value === "" || isUploadedAgentLogo(value), "Upload a PNG, JPEG, or WebP image."),
+    id: customId, creating: z.boolean().optional(), logo: z.string().refine(value => value === "" || isUploadedAgentLogo(value), "Upload a PNG, JPEG, or WebP image."),
   }).strict(), output: z.object({ ok: z.literal(true) }) },
 });
 
@@ -387,14 +396,17 @@ function countForMachine(db: Database, machineId: string, agentId: AgentId) {
     .get(machineId, agentId) as { count: number }).count;
 }
 
+const missingScansMigration = "ALTER TABLE usage_sync_state ADD COLUMN missing_scans INTEGER NOT NULL DEFAULT 0;";
+
 function upsertState(db: Database, machineId: string, agentId: AgentId, status: string, recordCount: number, error: string | null, successful: boolean) {
   const now = new Date().toISOString();
-  db.prepare(`INSERT INTO usage_sync_state (machine_id, provider_id, status, last_attempt_at, last_success_at, record_count, error)
-    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(machine_id, provider_id) DO UPDATE SET
+  db.prepare(`INSERT INTO usage_sync_state (machine_id, provider_id, status, last_attempt_at, last_success_at, record_count, error, missing_scans)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(machine_id, provider_id) DO UPDATE SET
+    missing_scans=CASE WHEN excluded.status='not-found' THEN usage_sync_state.missing_scans + 1 ELSE 0 END,
     status=excluded.status, last_attempt_at=excluded.last_attempt_at,
     last_success_at=COALESCE(excluded.last_success_at, usage_sync_state.last_success_at),
     record_count=excluded.record_count, error=excluded.error`)
-    .run(machineId, agentId, status, now, successful ? now : null, recordCount, error);
+    .run(machineId, agentId, status, now, successful ? now : null, recordCount, error, Number(status === "not-found"));
 }
 
 function upsertSourceEvents(db: Database, source: { id: string; rootReference: string; sha256: string; generation: string }, machine: Machine, agentId: AgentId, records: UsageRecord[], replace = false) {
@@ -873,7 +885,7 @@ export async function syncOpenCode(
     const message = errorMessage(error);
     if (message.includes("OpenCode CLI is required")) {
       upsertState(db, machine.id, agentId, "skipped", recordCount,
-        "OpenCode CLI is not installed; hosted OpenCode Go usage is already collected via Prime Agent sessions.", false);
+        "OpenCode CLI is not installed on this machine.", false);
       bb.log.info(`${machine.name}/opencode: skipped (no local OpenCode CLI)`);
     } else {
       upsertState(db, machine.id, agentId, "unavailable", recordCount, message, false);
@@ -1058,7 +1070,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration, customStopMigration, missingScansMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
     since: () => historyStartDay(),
@@ -1085,73 +1097,99 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  async function collect(serviceSignal?: AbortSignal, only?: string) {
+    activateCachedCatalog(db);
+    const machines = await bb.sdk.hosts.list({ signal: timeoutSignal(SYNC_HOSTS_TIMEOUT_MS, serviceSignal) });
+    if (!only) reconcileMachines(db, machines.map((machine) => machine.id));
+    for (const source of customSources.list()) {
+      if ((!only || only === customAgentId(source)) && source.enabled && !machines.some(machine => machine.id === source.machineId)) {
+        upsertState(db, source.machineId, customAgentId(source), "unavailable",
+          countForMachine(db, source.machineId, customAgentId(source)), "Machine is no longer enrolled.", false);
+      }
+    }
+    const collectorSettings = await settings.get();
+    const enabled = trackedAgentIds(db);
+    const tracked = AGENTS.filter(agent => (!only || only === agent.id) && enabled.has(agent.id));
+    // Cursor has plan limits but no local usage, so it has no sync state.
+    const usageAgents = tracked.filter((agent): agent is { id: Exclude<BuiltinAgentId, "cursor">; name: string } => agent.id !== "cursor");
+    // Finish built-in collection on every machine before running user adapters.
+    const syncBuiltins = async (machine: (typeof machines)[number]) => {
+      if (!usageAgents.length) return;
+      if (machine.status !== "connected") {
+        for (const agent of usageAgents) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
+        return;
+      }
+      let home: string;
+      try {
+        home = (await bb.sdk.hosts.directory({
+          hostId: machine.id,
+          signal: timeoutSignal(HOST_DIRECTORY_TIMEOUT_MS, serviceSignal),
+        })).directory;
+      } catch (error) {
+        const message = `Machine home directory could not be resolved: ${errorMessage(error)}`;
+        for (const agent of usageAgents) upsertState(db, machine.id, agent.id, "unavailable", countForMachine(db, machine.id, agent.id), message, false);
+        return;
+      }
+      const signal = (ms: number) => timeoutSignal(ms, serviceSignal);
+      const json = (agentId: HostJsonAgentId) => syncJsonAgent(bb, db, machine, home, agentId, collectorSettings, signal(JSON_AGENT_SYNC_TIMEOUT_MS));
+      const collectors: Record<BuiltinAgentId, () => Promise<unknown>> = {
+        codex: () => json("codex"),
+        claude: () => json("claude"),
+        copilot: () => json("copilot"),
+        dsh: () => json("dsh"),
+        fx: () => json("fx"),
+        grok: () => Promise.all([json("grok"), syncGrokLimits(bb, db, machine, signal(60_000))]),
+        pi: () => json("pi"),
+        prime: () => json("prime"),
+        antigravity: () => json("antigravity"),
+        thaura: () => json("thaura"),
+        devin: () => syncDevin(bb, db, machine, home, signal(DEVIN_SYNC_TIMEOUT_MS)),
+        cursor: async () => {}, // Plan limits only; read live with the other provider limits.
+        kilocode: () => syncKilocode(bb, db, machine, home, signal(KILOCODE_SYNC_TIMEOUT_MS)),
+        opencode: () => Promise.all([
+          syncOpenCode(bb, db, machine, signal(OPENCODE_SYNC_TIMEOUT_MS)),
+          syncOpenCodeGo(bb, db, machine, signal(OPENCODE_GO_SYNC_TIMEOUT_MS)),
+        ]),
+      };
+      await Promise.all(tracked.map(agent => collectors[agent.id]()));
+    };
+    for (const machine of machines) {
+      if (serviceSignal?.aborted) throw serviceSignal.reason;
+      await syncBuiltins(machine);
+    }
+    for (const machine of machines) {
+      serviceSignal?.throwIfAborted();
+      if (!only || only.startsWith("custom-")) await customSources.syncMachine(machine, serviceSignal, only);
+    }
+    return new Date().toISOString();
+  }
+
+  // A targeted scan must not race a full scan's source reconciliation or
+  // advance its completion timestamp. Coalesce double clicks on the same tile.
+  let tail = Promise.resolve();
+  const enqueue = (signal?: AbortSignal, only?: string) => {
+    const task = tail.then(() => collect(signal, only));
+    tail = task.then(() => {}, () => {});
+    return task;
+  };
+  const refreshing = new Set<string>();
+  const refreshErrors = new Map<string, string>();
+  function refreshAgent(id: string) {
+    if (refreshing.has(id) || id === "cursor") return;
+    refreshing.add(id);
+    refreshErrors.delete(id);
+    bb.realtime.publish("usage-updated", { stage: "started" });
+    void enqueue(undefined, id).catch(error => {
+      refreshErrors.set(id, errorMessage(error));
+    }).finally(() => {
+      refreshing.delete(id);
+      bb.realtime.publish("usage-updated", { stage: "completed" });
+    });
+  }
+
   const syncAll = (serviceSignal?: AbortSignal) => {
     const wasRunning = syncCoordinator.snapshot().running;
-    const result = syncCoordinator.run(async () => {
-      activateCachedCatalog(db);
-      const machines = await bb.sdk.hosts.list({ signal: timeoutSignal(SYNC_HOSTS_TIMEOUT_MS, serviceSignal) });
-      reconcileMachines(db, machines.map((machine) => machine.id));
-      for (const source of customSources.list()) {
-        if (source.enabled && !machines.some(machine => machine.id === source.machineId)) {
-          upsertState(db, source.machineId, customAgentId(source), "unavailable",
-            countForMachine(db, source.machineId, customAgentId(source)), "Machine is no longer enrolled.", false);
-        }
-      }
-      const collectorSettings = await settings.get();
-      const enabled = trackedAgentIds(db);
-      const tracked = AGENTS.filter(agent => enabled.has(agent.id));
-      // Cursor has plan limits but no local usage, so it has no sync state.
-      const usageAgents = tracked.filter((agent): agent is { id: Exclude<BuiltinAgentId, "cursor">; name: string } => agent.id !== "cursor");
-      // Finish built-in collection on every machine before running user adapters.
-      const syncBuiltins = async (machine: (typeof machines)[number]) => {
-        if (machine.status !== "connected") {
-          for (const agent of usageAgents) upsertState(db, machine.id, agent.id, "offline", countForMachine(db, machine.id, agent.id), null, false);
-          return;
-        }
-        let home: string;
-        try {
-          home = (await bb.sdk.hosts.directory({
-            hostId: machine.id,
-            signal: timeoutSignal(HOST_DIRECTORY_TIMEOUT_MS, serviceSignal),
-          })).directory;
-        } catch (error) {
-          const message = `Machine home directory could not be resolved: ${errorMessage(error)}`;
-          for (const agent of usageAgents) upsertState(db, machine.id, agent.id, "unavailable", countForMachine(db, machine.id, agent.id), message, false);
-          return;
-        }
-        const signal = (ms: number) => timeoutSignal(ms, serviceSignal);
-        const json = (agentId: HostJsonAgentId) => syncJsonAgent(bb, db, machine, home, agentId, collectorSettings, signal(JSON_AGENT_SYNC_TIMEOUT_MS));
-        const collectors: Record<BuiltinAgentId, () => Promise<unknown>> = {
-          codex: () => json("codex"),
-          claude: () => json("claude"),
-          copilot: () => json("copilot"),
-          dsh: () => json("dsh"),
-          fx: () => json("fx"),
-          grok: () => Promise.all([json("grok"), syncGrokLimits(bb, db, machine, signal(60_000))]),
-          pi: () => json("pi"),
-          prime: () => json("prime"),
-          antigravity: () => json("antigravity"),
-          thaura: () => json("thaura"),
-          devin: () => syncDevin(bb, db, machine, home, signal(DEVIN_SYNC_TIMEOUT_MS)),
-          cursor: async () => {}, // Plan limits only; read live with the other provider limits.
-          kilocode: () => syncKilocode(bb, db, machine, home, signal(KILOCODE_SYNC_TIMEOUT_MS)),
-          opencode: () => Promise.all([
-            syncOpenCode(bb, db, machine, signal(OPENCODE_SYNC_TIMEOUT_MS)),
-            syncOpenCodeGo(bb, db, machine, signal(OPENCODE_GO_SYNC_TIMEOUT_MS)),
-          ]),
-        };
-        await Promise.all(tracked.map(agent => collectors[agent.id]()));
-      };
-      for (const machine of machines) {
-        if (serviceSignal?.aborted) throw serviceSignal.reason;
-        await syncBuiltins(machine);
-      }
-      for (const machine of machines) {
-        serviceSignal?.throwIfAborted();
-        await customSources.syncMachine(machine, serviceSignal);
-      }
-      return new Date().toISOString();
-    });
+    const result = syncCoordinator.run(() => enqueue(serviceSignal));
 
     if (!wasRunning) {
       bb.realtime.publish("usage-updated", { stage: "started" });
@@ -1234,7 +1272,9 @@ export default async function plugin(bb: BbPluginApi) {
       // Agents not in the static list (e.g. per-account Codex profiles) still
       // need a filter entry or the dashboard would hide their records.
       const knownAgentIds = new Set<string>(AGENTS.map((agent) => agent.id));
-      const customLogos = customAgentLogos(customSources.list(), uploadedLogos());
+      const custom = customSources.list();
+      const customLogos = customAgentLogos(custom, uploadedLogos());
+      const tracked = new Set<string>([...enabled, ...custom.filter(row => row.enabled).map(customAgentId)]);
       const extraAgents = (db.prepare(`SELECT provider_id id, MAX(provider_name) name
         FROM usage_events GROUP BY provider_id ORDER BY name`).all() as Array<{ id: string; name: string }>)
         .filter((agent) => !knownAgentIds.has(agent.id))
@@ -1245,7 +1285,8 @@ export default async function plugin(bb: BbPluginApi) {
         lastSyncedAt: sync.completedAt,
         pricingVersion: pricingVersion(),
         machines,
-        agents: [...AGENTS, ...extraAgents],
+        agents: [...AGENTS, ...extraAgents].map(agent => tracked.has(agent.id.startsWith("codex-") ? "codex" : agent.id)
+          ? agent : { ...agent, status: "stopped" }),
         modelProviders,
         records,
         sources,
@@ -1258,7 +1299,30 @@ export default async function plugin(bb: BbPluginApi) {
       void syncAll().catch((error) => bb.log.error(`Usage sync failed: ${errorMessage(error)}`));
       return { ok: true as const };
     },
-    async agents() {
+    async discoverAgents() {
+      // A saved choice (including an explicit stop) suppresses discovery.
+      const saved = new Set((db.prepare("SELECT agent_id FROM tracked_agents").all() as Array<{ agent_id: string }>).map(row => row.agent_id));
+      const candidates = discoveryId.options.filter(id => !saved.has(id));
+      if (!candidates.length) return [];
+      const signal = AbortSignal.timeout(4000);
+      const hosts = await bb.sdk.hosts.list({ signal });
+      const results = await Promise.all(hosts.filter(host => host.status === "connected").map(async host => {
+        try {
+          return await bb.hosts.experimental_client({ contract: usageHostContract })
+            .call("discover", candidates, { hostId: host.id, signal, timeoutMs: 4000 });
+        } catch { return []; } // Older host workers still support manual additions.
+      }));
+      return candidates.filter(id => results.some(found => found.includes(id)));
+    },
+    syncAgent({ id }) {
+      const enabled = isBuiltinAgentId(id) ? trackedAgentIds(db).has(id)
+        : customSources.list().some(row => row.enabled && customAgentId(row) === id);
+      if (!enabled || id === "cursor") throw new Error("This agent has no active usage collector.");
+      refreshAgent(id);
+      return { ok: true as const };
+    },
+    async agents(input) {
+      const { start, end } = input ?? settingsWindow();
       let hosts: Array<{ id: string; name: string; connected: boolean }> | null = null;
       try {
         hosts = (await bb.sdk.hosts.list({ signal: AbortSignal.timeout(DASHBOARD_HOSTS_TIMEOUT_MS) }))
@@ -1266,12 +1330,20 @@ export default async function plugin(bb: BbPluginApi) {
       } catch { /* Fall back to the machines the database knows. */ }
       const enabled = trackedAgentIds(db);
       const bucket = "CASE WHEN provider_id LIKE 'codex-%' THEN 'codex' ELSE provider_id END";
-      const usage = new Map((db.prepare(`SELECT ${bucket} id, SUM(CASE WHEN day >= ? THEN processed_tokens ELSE 0 END) tokens,
-        MAX(day) lastDay FROM usage_events GROUP BY 1`).all(historyStartDay(30)) as Array<{ id: string; tokens: number; lastDay: string }>)
+      const usage = new Map((db.prepare(`SELECT ${bucket} id, SUM(CASE WHEN day BETWEEN ? AND ? THEN processed_tokens ELSE 0 END) tokens,
+        MAX(day) lastDay FROM usage_events WHERE day <= ? AND processed_tokens > 0 GROUP BY 1`).all(start, end, end) as Array<{ id: string; tokens: number; lastDay: string }>)
         .map(row => [row.id, row]));
-      const states = new Map<string, Array<{ machineId: string; status: string; error: string | null }>>();
-      for (const row of db.prepare("SELECT provider_id id, machine_id machineId, status, error FROM usage_sync_state")
-        .all() as Array<{ id: string; machineId: string; status: string; error: string | null }>) {
+      // Attribute shared events to the same machine as the dashboard.
+      const machineTotals = db.prepare(`WITH canonical AS (
+        SELECT e.provider_id, e.processed_tokens, MIN(s.machine_id) machineId FROM usage_events e
+        JOIN usage_event_sources es ON es.event_key=e.event_key JOIN usage_sources s ON s.source_id=es.source_id
+        WHERE e.day BETWEEN ? AND ? GROUP BY e.event_key
+      ) SELECT ${bucket} id, machineId, SUM(processed_tokens) tokens FROM canonical GROUP BY 1, 2`)
+        .all(start, end) as Array<{ id: string; machineId: string; tokens: number }>;
+      type Scan = Pick<SourceState, "machineId" | "status" | "error" | "lastSuccessAt"> & { missingScans: number };
+      const states = new Map<string, Scan[]>();
+      for (const row of db.prepare("SELECT provider_id id, machine_id machineId, status, error, last_success_at lastSuccessAt, missing_scans missingScans FROM usage_sync_state")
+        .all() as Array<Scan & { id: string }>) {
         states.set(row.id, [...states.get(row.id) ?? [], row]);
       }
       const knownNames = new Map((db.prepare(`SELECT machine_id id, MAX(machine_name) name FROM usage_sources GROUP BY 1
@@ -1286,13 +1358,22 @@ export default async function plugin(bb: BbPluginApi) {
           tokens30d: history?.tokens ?? 0, hasHistory: Boolean(history), limitsOnly,
           machines, states: on ? states.get(id) ?? [] : [],
         });
-        return { ...summary, tokens30d: history?.tokens ?? 0, lastUsedDay: history?.lastDay ?? null };
+        const details = limitsOnly ? [] : machines.map(machine => {
+          const scan = states.get(id)?.find(row => row.machineId === machine.id);
+          const status = !machine.connected ? "offline" : !scan || scan.status === "offline" ? "checking" : scan.status;
+          const tokens30d = machineTotals.find(row => row.id === id && row.machineId === machine.id)?.tokens ?? 0;
+          return { id: machine.id, name: machine.name, tokens30d, status, lastSuccessAt: scan?.lastSuccessAt ?? null,
+            error: status === "partial" || status === "unavailable" ? scan?.error ?? null : null };
+        });
+        const suggestStop = summary.status === "not-found" && machines.every(machine => machine.connected &&
+          (states.get(id)?.find(row => row.machineId === machine.id)?.missingScans ?? 0) >= 3);
+        return { ...summary, suggestStop, machines: details, refreshing: refreshing.has(id), refreshError: refreshErrors.get(id) ?? null, tokens30d: history?.tokens ?? 0, lastUsedDay: history?.lastDay ?? null };
       };
       const builtins = BUILTIN_AGENTS.map(agent => {
         const on = enabled.has(agent.id);
         return {
           id: agent.id, name: agent.name, kind: "builtin" as const, primary: agent.primary, description: agent.description,
-          source: agent.source, enabled: on, ...describe(agent.id, on, allMachines, agent.id === "cursor"),
+          source: agent.source, newMachines: [], enabled: on, ...describe(agent.id, on, allMachines, agent.id === "cursor"),
         };
       });
       const sources = customSources.list();
@@ -1310,6 +1391,8 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           id, name: rows[0]!.name, kind: "custom" as const, primary: false,
           description: rows.length === 1 ? `Custom · ${rows[0]!.machineName}` : `Custom · ${rows.length} machines`,
+          newMachines: (hosts ?? []).filter(host => host.connected && !rows.some(row => row.machineId === host.id))
+            .map(({ id, name }) => ({ id, name })),
           source: "its usage adapter", enabled: on, ...describe(id, on, machines), ...(logoUrl ? { logoUrl } : {}),
         };
       }).sort((a, b) => a.name.localeCompare(b.name));
@@ -1317,30 +1400,18 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async setAgentTracked({ id, enabled }) {
       if (id.startsWith("custom-")) {
-        const rows = customSources.list().filter(source => `custom-${source.id}` === id);
-        if (rows.length === 0) throw new Error("Unknown custom agent.");
-        if (enabled) {
-          await Promise.all(rows.map(row => customSources.enable(row.id, row.machineId)));
-          bb.realtime.publish("usage-updated", { stage: "completed" });
-          // Scan in the background; a failure shows on the agent's tile.
-          for (const row of rows) void customSources.sync(row.id, row.machineId).catch(error => bb.log.warn(`Custom source ${row.id}: ${errorMessage(error)}`));
-        } else {
-          await Promise.all(rows.map(row => customSources.disable(row.id, row.machineId)));
-        }
-        return { ok: true as const };
+        await customSources.setTracked(id.slice("custom-".length), enabled);
+      } else {
+        if (!isBuiltinAgentId(id)) throw new Error("Unknown agent.");
+        setAgentTracked(db, id, enabled);
+        if (!enabled) db.prepare("DELETE FROM usage_sync_state WHERE provider_id=?").run(id);
+        bb.realtime.publish("usage-updated", { stage: "completed" });
       }
-      if (!isBuiltinAgentId(id)) throw new Error("Unknown agent.");
-      setAgentTracked(db, id, enabled);
-      if (!enabled) db.prepare("DELETE FROM usage_sync_state WHERE provider_id=?").run(id);
-      bb.realtime.publish("usage-updated", { stage: "completed" });
-      if (enabled) {
-        // A scan already in flight read the old list; collect again once it ends.
-        const inFlight = syncCoordinator.snapshot().running ? syncAll().catch(() => undefined) : Promise.resolve();
-        void inFlight.then(() => syncAll()).catch((error) => bb.log.error(`Usage sync failed: ${errorMessage(error)}`));
-      }
+      if (enabled) refreshAgent(id);
       return { ok: true as const };
     },
-    setAgentLogo({ id, logo }) {
+    setAgentLogo({ id, logo, creating }) {
+      if (creating && customSources.list().some(row => row.id === id)) throw new Error("That agent already exists.");
       if (logo) db.prepare(`INSERT INTO agent_logos (agent_id, logo) VALUES (?, ?)
         ON CONFLICT(agent_id) DO UPDATE SET logo=excluded.logo`).run(`custom-${id}`, logo);
       else db.prepare("DELETE FROM agent_logos WHERE agent_id=?").run(`custom-${id}`);

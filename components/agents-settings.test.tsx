@@ -16,7 +16,7 @@ type SettingsAgent = import("./agents-settings").SettingsAgent;
 
 const agent = (id: string, name: string, enabled: boolean, extra = {}) => ({
   id, name, kind: "builtin", primary: enabled, description: `${name} sessions`, source: `~/.${id}`, enabled,
-  tokens30d: 0, lastUsedDay: null, status: "checking", error: null, failedMachines: [], foundOn: [], missingOn: [], offlineOn: [], ...extra,
+  tokens30d: 0, lastUsedDay: null, machines: [], newMachines: [], suggestStop: false, refreshing: false, refreshError: null, status: "checking", error: null, failedMachines: [], foundOn: [], missingOn: [], offlineOn: [], ...extra,
 });
 let agents: ReturnType<typeof agent>[];
 let root: Root | undefined;
@@ -40,6 +40,7 @@ beforeEach(() => {
   ];
   sdk.navigate.toCompose.mockReset();
   sdk.rpc.call.mockReset().mockImplementation(async (method: string, input?: { id: string; enabled: boolean }) => {
+    if (method === "discoverAgents") return ["copilot"];
     if (method === "agents") return { agents: structuredClone(agents) };
     if (method === "setAgentTracked") agents = agents.map(row => row.id === input!.id ? { ...row, enabled: input!.enabled } : row);
     return { ok: true };
@@ -65,7 +66,7 @@ describe("agent status text", () => {
   it("tells apart every reason a tile shows no tokens", () => {
     const text = (extra: object) => agentStatusText(agent("antigravity", "Antigravity", true, extra) as SettingsAgent);
     expect(text({ status: "not-found", missingOn: [fedora] })).toEqual({
-      label: "No logs on fedora", hint: "Looked for ~/.antigravity on fedora. Remove Antigravity if you don't use it.",
+      label: "No logs on fedora", hint: "Looked for ~/.antigravity on fedora. Stop tracking Antigravity if you don't use it.",
     });
     expect(text({ status: "not-found", missingOn: [fedora, laptop] }).label).toBe("No logs found");
     expect(text({ status: "no-usage", foundOn: [laptop] }).hint).toBe("Found ~/.antigravity on Laptop, but it holds no token usage yet.");
@@ -81,15 +82,52 @@ describe("coding agents settings", () => {
     expect(container.textContent).toContain("412.3M tokens");
     expect(container.textContent).toContain("Sync failed");
     expect(container.textContent).not.toContain("GitHub Copilot");
-    // Only custom agents can be repaired from here; a built-in failure explains itself on hover.
-    expect(Array.from(container.querySelectorAll("button")).filter(item => item.textContent === "Fix with bb")).toHaveLength(1);
+    await act(async () => { buttonWithText("Codex").click(); });
+    await act(async () => { buttonWithText("Check again").click(); });
+    expect(sdk.rpc.call).toHaveBeenCalledWith("syncAgent", { id: "codex" });
+    expect(sdk.rpc.call).toHaveBeenCalledWith("agents", expect.objectContaining({ start: expect.any(String), end: expect.any(String) }));
   });
 
-  it("removes an agent from its tile", async () => {
+  it("stops tracking from details and supports undo", async () => {
     await mount();
-    await act(async () => { button("Remove Codex")!.click(); });
+    await act(async () => { buttonWithText("Codex").click(); });
+    await act(async () => { buttonWithText("Stop tracking").click(); });
     expect(sdk.rpc.call).toHaveBeenCalledWith("setAgentTracked", { id: "codex", enabled: false });
-    expect(button("Remove Codex")).toBeNull();
+    expect(buttonWithText("Codex")).toBeUndefined();
+    await act(async () => { buttonWithText("Undo").click(); });
+    expect(buttonWithText("Codex")).toBeTruthy();
+  });
+
+  it("keeps the token count visible alongside a partial sync", async () => {
+    agents[1].tokens30d = 800;
+    await mount();
+    expect(buttonWithText("Grok Agent").textContent).toContain("800 tokens");
+    expect(buttonWithText("Grok Agent").textContent).toContain("Partial");
+  });
+
+  it("reports a rejected add inside the catalog and lets the user retry", async () => {
+    await mount();
+    await act(async () => { buttonWithText("Add agent").click(); });
+    expect(button("Add GitHub Copilot")!.textContent).toContain("Detected");
+    sdk.rpc.call.mockRejectedValueOnce(new Error("Save failed"));
+    await act(async () => { button("Add GitHub Copilot")!.click(); });
+    expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("Save failed");
+    expect(button("GitHub Copilot added")).toBeNull();
+    await act(async () => { button("Add GitHub Copilot")!.click(); });
+    expect(button("GitHub Copilot added")).toBeTruthy();
+  });
+
+  it("shows tracked matches and rejects duplicate IDs from the manual form", async () => {
+    await mount();
+    await act(async () => { buttonWithText("Add agent").click(); });
+    await type(document.querySelector<HTMLInputElement>('input[placeholder="Search agents"]')!, "codex");
+    expect(button("Codex already tracked")?.disabled).toBe(true);
+    expect(buttonWithText("Add “codex”")).toBeUndefined();
+    await act(async () => { buttonWithText("Another agent").click(); });
+    await type(document.querySelector<HTMLInputElement>('input[placeholder="Goose"]')!, "GOOSE!");
+    await act(async () => { buttonWithText("Set up with bb").click(); });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("already exists");
+    expect(sdk.navigate.toCompose).not.toHaveBeenCalled();
   });
 
   it("adds a catalog agent in one click and keeps it marked as added", async () => {
@@ -98,7 +136,7 @@ describe("coding agents settings", () => {
     await act(async () => { button("Add GitHub Copilot")!.click(); });
     expect(sdk.rpc.call).toHaveBeenCalledWith("setAgentTracked", { id: "copilot", enabled: true });
     expect(button("GitHub Copilot added")).not.toBeNull();
-    expect(button("Remove GitHub Copilot")).not.toBeNull();
+    expect(container.textContent).toContain("GitHub Copilot");
   });
 
   it("turns an unmatched search into a custom agent set up by bb", async () => {
@@ -119,6 +157,7 @@ describe("coding agents settings", () => {
 
   it("opens a repair chat for a failing custom agent", async () => {
     await mount();
+    await act(async () => { buttonWithText("Goose").click(); });
     await act(async () => { buttonWithText("Fix with bb").click(); });
     const prompt = sdk.navigate.toCompose.mock.calls[0][0].initialPrompt;
     expect(prompt).toContain("(ID goose)");
