@@ -14,14 +14,18 @@ type CatalogModel = { id: string; cost?: ModelCost };
 export type CatalogProvider = { id?: string; name?: string; models: Record<string, CatalogModel> };
 const catalog = providers as unknown as Record<string, CatalogProvider>;
 
+const pricingCache = new Map<string, PricingResult>();
+
 let activeCatalog: { revision: string; providers: Record<string, CatalogProvider> } | null = null;
 
 export function setPricingCatalog(providers: Record<string, CatalogProvider>, revision: string) {
   activeCatalog = { revision, providers };
+  pricingCache.clear();
 }
 
 export function resetPricingCatalog() {
   activeCatalog = null;
+  pricingCache.clear();
 }
 
 function activeProviders() {
@@ -56,7 +60,7 @@ export function pricingVersion() {
 
 export function normalizeProviderId(providerId: string) {
   const normalized = providerId.trim().toLowerCase().replace(/_/g, "-");
-  return providerAliases[normalized] ?? (normalized || "unknown");
+  return Object.hasOwn(providerAliases, normalized) ? providerAliases[normalized]! : (normalized || "unknown");
 }
 
 function normalizedModelIds(providerId: string, model: string) {
@@ -160,21 +164,51 @@ function uniqueCatalogMatch(modelIds: string[]): PricingResult | null {
   return null;
 }
 
+// Only these reported builds use the upstream API rate. Arbitrary suffixes
+// like "-mini" can identify separately priced models.
+const qwen4Builds = new Set([
+  "dealignai-qwen4-35b-a3b",
+  "qwen4-35b-a3b-dealignai",
+  "qwen4-35b-a3b-unbound",
+  "qwen4-35b-a3b-custom-qwen4-35b-abliterated",
+]);
+
 export function resolvePricing(rawProviderId: string, model: string): PricingResult {
+  const key = JSON.stringify([rawProviderId, model]);
+  const cached = pricingCache.get(key);
+  if (cached) return cached;
+  let result = lookupPricing(rawProviderId, model);
+  if (result.status === "unknown" && qwen4Builds.has(model.trim().toLowerCase())) {
+    const { alibaba, local } = activeProviders();
+    if (alibaba && (result.modelProviderId === "alibaba" || (result.modelProviderId === "local" && !local))) {
+      const base = matchWithinProvider("alibaba", alibaba, "qwen4-35b-a3b");
+      if (base) result = { ...base, status: "models-dev-alias" };
+    }
+  }
+  // Bound memory even when adapters report many distinct or unknown models.
+  if (pricingCache.size >= 1000) pricingCache.delete(pricingCache.keys().next().value!);
+  pricingCache.set(key, result);
+  return result;
+}
+
+function lookupPricing(rawProviderId: string, model: string): PricingResult {
   const modelProviderId = normalizeProviderId(rawProviderId);
-  const provider = activeProviders()[modelProviderId];
+  const providers = activeProviders();
+  const provider = Object.hasOwn(providers, modelProviderId) ? providers[modelProviderId] : undefined;
   if (provider) {
     const match = matchWithinProvider(modelProviderId, provider, model);
     if (match) return match;
   }
 
-  const builtin = builtinPrices[modelProviderId]?.models[model.trim().toLowerCase()];
+  const pinned = Object.hasOwn(builtinPrices, modelProviderId) ? builtinPrices[modelProviderId] : undefined;
+  const modelId = model.trim().toLowerCase();
+  const builtin = pinned && Object.hasOwn(pinned.models, modelId) ? pinned.models[modelId] : undefined;
   if (builtin) {
-    return { modelProviderId, modelProviderName: providerName(modelProviderId, provider) || builtinPrices[modelProviderId]!.name!, price: builtin, status: "models-dev-exact" };
+    return { modelProviderId, modelProviderName: providerName(modelProviderId, provider) || pinned!.name!, price: builtin, status: "models-dev-exact" };
   }
 
   // Explicit providers must never inherit a different vendor's rates.
-  if (provider || builtinPrices[modelProviderId]) {
+  if (provider || pinned) {
     return { modelProviderId, modelProviderName: providerName(modelProviderId, provider), price: null, status: "unknown" };
   }
 

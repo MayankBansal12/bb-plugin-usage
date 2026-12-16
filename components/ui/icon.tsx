@@ -1,6 +1,7 @@
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import {
   AiContentGenerator01Icon,
+  ImageUpload01Icon,
   Alert02Icon,
   AlertCircleIcon,
   Archive03Icon,
@@ -384,6 +385,7 @@ const ICON_MAP = {
   RotateCcw: Refresh01Icon,
   Rows2: LayoutTwoRowIcon,
   Rows3: LayoutThreeRowIcon,
+  ImageUpload: ImageUpload01Icon,
   Search: Search01Icon,
   Sent: SentIcon,
   Settings: Settings01Icon,

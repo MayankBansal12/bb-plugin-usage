@@ -58,7 +58,7 @@ const proxyFixture = {
   google: catalogProvider({ "gemini-3.8-flash": { input: 0.3, output: 2.5 } }, "Google"),
   deepseek: catalogProvider({ "deepseek-flash": { input: 0.14, output: 0.28 } }, "DeepSeek"),
   xai: catalogProvider({ "grok-4.6": { input: 3, output: 15 } }, "xAI"),
-  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 } }, "Alibaba"),
+  alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 }, "qwen4-35b-a3b": { input: 2.4, output: 9.6 } }, "Alibaba"),
   "kimi-for-coding": catalogProvider({ k3: { input: 0.6, output: 2.5 } }, "Kimi for Coding"),
   "reseller-a": catalogProvider({ "exclusive-model": { input: 9, output: 9 }, "shared-model": { input: 9, output: 9 } }),
   "reseller-b": catalogProvider({ "shared-model": { input: 8, output: 8 } }),
@@ -95,6 +95,28 @@ describe("proxy provider fallback", () => {
     expect(resolvePricing("cliproxy", "qwen3.8-max")).toMatchObject({ modelProviderId: "alibaba", price: { input: 2.4, output: 9.6 } });
   });
 
+  it.each(["local", "alibaba"])("prices only the known Qwen builds reported by %s", (provider) => {
+    setPricingCatalog(proxyFixture, "test");
+    for (const model of ["dealignai-qwen4-35b-a3b", "qwen4-35b-a3b-dealignai", "qwen4-35b-a3b-unbound", "qwen4-35b-a3b-custom-qwen4-35b-abliterated"]) {
+      expect(resolvePricing(provider, model)).toMatchObject({
+        modelProviderId: "alibaba", status: "models-dev-alias", price: { input: 2.4, output: 9.6 },
+      });
+    }
+    expect(priceFor(provider, "qwen4-35b-a3b-mini")).toBeNull();
+    expect(priceFor(provider, "qwen4-35b-a3b-unbound-HIGH")).toBeNull();
+  });
+
+  it("keeps exact build rates and requires an Alibaba base rate for the fallback", () => {
+    const model = "dealignai-qwen4-35b-a3b";
+    const models = { ...proxyFixture.alibaba.models, ...catalogProvider({ [model]: { input: 0, output: 0 } }).models };
+    setPricingCatalog({ ...proxyFixture, alibaba: { models } }, "exact");
+    expect(resolvePricing("alibaba", model)).toMatchObject({ status: "models-dev-exact", price: { input: 0 } });
+    expect(priceFor("local", model)?.input).toBe(0);
+    expect(priceFor("openai", model)).toBeNull();
+    setPricingCatalog({ alibaba: catalogProvider({}) }, "missing");
+    expect(priceFor("local", model)).toBeNull();
+  });
+
   it("falls back to a globally unique match outside first-party vendors", () => {
     setPricingCatalog(proxyFixture, "test");
     expect(resolvePricing("cliproxy", "exclusive-model")).toMatchObject({ modelProviderId: "reseller-a", status: "models-dev-alias" });
@@ -125,4 +147,25 @@ describe("proxy provider fallback", () => {
     expect(resolvePricing("cliproxy", "gpt-5.6-terra-high")).toMatchObject({ modelProviderId: "openai", status: "models-dev-alias", price: { input: 2 } });
     expect(priceFor("cliproxy", "swe-2-max")).toBeNull();
   });
+});
+
+
+it("reuses known and unknown lookups and invalidates them when the catalog changes", () => {
+  let reads = 0;
+  const models = { small: { id: "small", get cost() { reads++; return { input: 1, output: 2 }; } } };
+  setPricingCatalog({ openai: { models } }, "cached");
+  const known = resolvePricing("openai", "small");
+  const unknown = resolvePricing("local", "unlisted");
+  const before = reads;
+  for (let i = 0; i < 100; i++) {
+    expect(resolvePricing("openai", "small")).toEqual(known);
+    expect(resolvePricing("local", "unlisted")).toEqual(unknown);
+  }
+  expect(reads).toBe(before);
+  setPricingCatalog({ openai: catalogProvider({ small: { input: 3, output: 4 } }),
+    local: catalogProvider({ unlisted: { input: 5, output: 6 } }) }, "updated");
+  expect(priceFor("openai", "small")?.input).toBe(3);
+  expect(priceFor("local", "unlisted")?.input).toBe(5);
+  resetPricingCatalog();
+  expect(priceFor("local", "unlisted")).toBeNull();
 });
