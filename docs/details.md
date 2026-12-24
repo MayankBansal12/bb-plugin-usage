@@ -109,7 +109,17 @@ Collectors run in the plugin's bb host worker on each enrolled machine, one non-
 
 JSON-log collection requires Node.js on each enrolled machine. Logs are streamed and reduced to usage metadata on that machine, so large histories are not transferred through BB's file API. A metadata-only per-file cache in `~/.cache/bb-plugin-usage/json-log-scan-v1/` makes later syncs reparse only changed files. The initial 365-day scan can take longer on machines with large histories.
 
-For a custom `CODEX_HOME` outside the default locations, add the home directory to **Extra Codex homes** (`codexHomes`) in the plugin settings. Separate paths with semicolons or newlines; `~` expands to each enrolled machine's home. Both active and archived sessions are scanned, and these extra homes report under Codex. Copies of the same session within an account are counted once. The first sync after upgrading reparses Codex logs to populate session identities in the metadata cache; later syncs reuse unchanged files.
+### Codex accounts
+
+Both active and archived sessions are scanned. In the plugin settings, separate paths with semicolons or newlines. Each machine expands `~` to its own home.
+
+- **Extra Codex homes** (`codexHomes`) adds paths to the main Codex total. These paths and `~/.codex` take precedence over sibling discovery. An existing `~/.codex-profiles/<name>` folder listed by its exact path keeps its original separate profile.
+- **Extra Codex profile homes** (`codexProfileHomes`) assigns a display name to a separate account. For example, `Work=~/work-codex; Personal=~/personal-codex`. A bare path uses its last folder name. A label of `codex` groups that profile under Codex. An explicit name overrides a discovered name for the same directory.
+- **Discover sibling Codex profiles** (`discoverCodexSiblings`) also checks `~/.codex-<name>` directories. This is off by default because backup folders can contain copies of sessions. The standard `~/.codex-profiles/<name>` layout works without this option.
+
+Profile labels appear in Usage. The collector identifies each separate profile by a digest of its resolved directory and sends no raw home paths in usage rows. Edit the label before the equals sign to rename a profile and its retained history. Removing a profile from the scan keeps its previous usage. Moving logs between separate accounts or switching between grouped and separate tracking can count copied history again. Keep each account in one location.
+
+The first sync after upgrading rebuilds Codex metadata. Primary usage keeps its existing identity. Previously named accounts are matched to their original profile folders. If a Codex scan is incomplete, the plugin keeps the last complete snapshot and retries on the next sync.
 
 Devin collection requires Node.js 22.13 or newer (for `node:sqlite`) on each enrolled machine. The session database is queried read-only and reduced to per-day token aggregates on the host; only usage metadata fields are extracted, so prompts and message content never leave the machine. A missing database reports as no data, while a database that exists but cannot be read (for example under an older Node.js) surfaces as a sync error for the Devin source only. Devin records ACU totals rather than per-request USD, so its usage shows token counts with unknown cost.
 

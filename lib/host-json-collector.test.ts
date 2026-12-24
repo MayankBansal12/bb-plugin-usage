@@ -429,6 +429,108 @@ describe("host JSON usage collector", () => {
     expect(second.rows).toEqual(first.rows);
   });
 
+  it("keeps primary roots together when sibling discovery is enabled and sessions move", async () => {
+    const home = await temporaryDirectory();
+    const roots = [join(home, ".codex", "sessions"), join(home, ".codex-work", "sessions")];
+    for (const root of roots) await mkdir(root, { recursive: true });
+    await mkdir(join(home, ".codex-secret-client"));
+    await mkdir(join(home, ".codex-profiles"));
+    const cache = join(home, "cache.json");
+    const options = { accountRoots: [{ root: home, prefix: ".codex-" }] };
+    const a = join(roots[0]!, "rollout-a.jsonl");
+    const b = join(roots[1]!, "rollout-b.jsonl");
+    await writeFile(a, codexRollout("same-id", 100));
+    const first = await scan("codex", roots, cache, options);
+    expect(first.rows).toHaveLength(1);
+    expect(first.rows[0]?.homeTag).toBeUndefined();
+    expect(first.homes).toEqual([]);
+    await copyFile(a, b);
+    expect((await scan("codex", roots, cache, options)).rows).toEqual(first.rows);
+    await rm(a);
+    expect((await scan("codex", roots, cache, options)).rows).toEqual(first.rows);
+  });
+
+  it("keeps a conventional profile identity when a configured alias points to it", async () => {
+    const home = await temporaryDirectory();
+    const root = join(home, ".codex", "sessions");
+    const accountRoot = join(home, ".codex-profiles");
+    const profile = join(accountRoot, "old");
+    const alias = join(home, "link");
+    await mkdir(join(profile, "sessions"), { recursive: true });
+    await writeFile(join(profile, "sessions", "rollout-x.jsonl"), codexRollout("same-id", 100));
+    await symlink(profile, alias, "dir");
+    const cache = join(home, "cache.json");
+    const options = { accountRoots: [{ root: accountRoot }] };
+    const first = await scan("codex", root, cache, options);
+    const changed = await scan("codex", root, cache, {
+      ...options, accountHomes: [{ account: "new", home: alias }],
+    });
+    expect(changed.fileCount).toBe(1);
+    expect(changed.reusedFileCount).toBe(1);
+    expect(changed.rows).toEqual([{ ...first.rows[0], account: "new" }]);
+    expect(JSON.stringify(changed)).not.toContain(home);
+  });
+
+  it("does not emit stale account labels on discovery failure during a rename", async () => {
+    const home = await temporaryDirectory();
+    const root = join(home, ".codex", "sessions");
+    const dir = join(home, "work");
+    const sessions = join(dir, "sessions");
+    const cache = join(home, "cache.json");
+    const run = (account: string) => scan("codex", root, cache, { accountHomes: [{ account, home: dir }] });
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(sessions, "rollout-x.jsonl"), codexRollout("x", 300));
+    expect((await run("old")).rows[0]?.account).toBe("old");
+    await rename(sessions, join(dir, "saved"));
+    await symlink(sessions, sessions);
+    const partial = await run("new");
+    expect(partial.failureCount).toBeGreaterThan(0);
+    expect(partial.rows).toEqual([]);
+    await rm(sessions);
+    await rename(join(dir, "saved"), sessions);
+    const recovered = await run("new");
+    expect(recovered.rows).toMatchObject([{ account: "new", uncachedInputTokens: 300 }]);
+  });
+
+  it.each(["work", "./work", "///work", "work/../work"])("preserves the conventional profile name for an overlapping extra root %s", async spelling => {
+    const home = await temporaryDirectory();
+    const parent = join(home, ".codex-profiles");
+    const root = join(parent, "work", "sessions");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "rollout-x.jsonl"), codexRollout("x", 100));
+    // Mixed separators on Windows match the server's slash-joined paths.
+    const result = await scan("codex", `${parent}/${spelling}/sessions`, join(home, "cache"), { accountRoots: [{ root: parent }] });
+    expect(result.rows).toMatchObject([{ account: "work", uncachedInputTokens: 100 }]);
+    expect(result.homes).toMatchObject([{ legacyTag: createHash("sha256").update(join(parent, "work")).digest("hex").slice(0, 12) }]);
+  });
+
+  it.each(["B", "x".repeat(81)])("matches the previous sorted and truncated profile identity for %s", async first => {
+    const home = await temporaryDirectory();
+    const parent = join(home, ".codex-profiles");
+    const profile = join(home, "real");
+    await mkdir(parent);
+    await mkdir(join(profile, "sessions"), { recursive: true });
+    await writeFile(join(profile, "sessions", "rollout-x.jsonl"), codexRollout("x", 100));
+    await symlink(profile, join(parent, "z"), "dir");
+    await symlink(profile, join(parent, first), "dir");
+    const result = await scan("codex", join(home, ".codex", "sessions"), join(home, "cache"), { accountRoots: [{ root: parent }] });
+    const legacyTag = createHash("sha256").update(join(parent, first.slice(0, 80))).digest("hex").slice(0, 12);
+    expect(result.homes).toMatchObject([{ legacyTag, account: first.slice(0, 80) }]);
+    expect(result.rows).toMatchObject([{ account: first.slice(0, 80), uncachedInputTokens: 100 }]);
+  });
+
+  it("collects readable Codex logs when the metadata cache is unavailable", async () => {
+    const home = await temporaryDirectory();
+    const root = join(home, "sessions");
+    await mkdir(root);
+    await writeFile(join(root, "rollout-x.jsonl"), codexRollout("x", 100));
+    await writeFile(join(home, "cache"), "not a directory");
+    const result = await scan("codex", root, join(home, "cache", "file"));
+    expect(result.failureCount).toBe(0);
+    expect(result.cacheWarning).toBeTruthy();
+    expect(result.rows).toMatchObject([{ uncachedInputTokens: 100 }]);
+  });
+
   it("attributes sibling .codex-* homes and configured homes to their accounts", async () => {
     const directory = await temporaryDirectory();
     const home = join(directory, "home");

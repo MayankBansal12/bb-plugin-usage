@@ -34,9 +34,10 @@ export type HostJsonScanResult = {
   changedFileCount: number;
   reusedFileCount: number;
   failureCount: number;
+  cacheWarning?: string;
   error: string | null;
   rows: HostUsageAggregate[];
-  homes?: Array<{ homeTag: string; account: string }>;
+  homes?: Array<{ homeTag: string; account: string; legacyTag?: string }>;
 };
 
 type CollectorDependencies = {
@@ -56,7 +57,7 @@ const aggregateSchema = z.object({
   model: z.string(),
   project: z.string().default("Unknown"),
   account: z.string().optional(),
-  homeTag: z.string().optional(),
+  homeTag: z.string().regex(/^[a-f0-9]{12}$/).optional(),
   loggedCostUsd: z.number().finite().nullable(),
   uncachedInputTokens: z.number().int().nonnegative(),
   cachedInputTokens: z.number().int().nonnegative(),
@@ -69,9 +70,10 @@ const scanResultSchema = z.object({
   changedFileCount: z.number().int().nonnegative(),
   reusedFileCount: z.number().int().nonnegative(),
   failureCount: z.number().int().nonnegative(),
+  cacheWarning: z.string().optional(),
   error: z.string().nullable(),
   rows: z.array(aggregateSchema),
-  homes: z.array(z.object({ homeTag: z.string(), account: z.string() })).optional(),
+  homes: z.array(z.object({ homeTag: z.string().regex(/^[a-f0-9]{12}$/), account: z.string(), legacyTag: z.string().optional() })).optional(),
 });
 
 // This function is compiled by generate:collectors and executed on the host. Keep
@@ -126,6 +128,11 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   type CacheEntry = { signature: string; rows: CachedUsageRow[] };
   type Cache = { version: number; agentId: HostJsonAgentId; files: Record<string, CacheEntry> };
   const failures: string[] = [];
+  let cacheWarning: string | undefined;
+  function cacheProblem(message: string) {
+    if (input.agentId === "codex") cacheWarning = message;
+    else failures.push(message);
+  }
   let discoveryFailed = false;
   const cutoffMs = Date.parse(`${input.sinceDay}T00:00:00Z`);
   const canDecompressZstd = typeof zlib.zstdDecompressSync === "function";
@@ -137,6 +144,8 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   // carried this scan so the server can detect relabels of homes it never
   // configured (e.g. convention-discovered ~/.codex-* directories).
   const observedHomes = new Map<string, string>();
+  const legacyTags = new Map<string, string>();
+  const legacyByTag = new Map<string, string>();
 
   function object(value: unknown): Record<string, unknown> | null {
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -714,75 +723,84 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       cache = { version: cacheVersion, agentId: input.agentId, files };
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push("The prior metadata cache could not be read.");
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") cacheProblem("The prior metadata cache could not be read.");
   }
 
   const discovered: string[] = [];
-  for (const root of [...new Set(input.roots)]) {
-    const before = discovered.length;
-    await walk(root, discovered);
-    // Codex scan roots are <home>/sessions and <home>/archived_sessions, so
-    // the home owning each discovered file is the walked root's parent.
-    if (input.agentId === "codex") {
-      const rootHome = path.dirname(root);
-      observedHomes.set(homeTagFor(rootHome), "");
-      for (const filePath of discovered.slice(before)) {
-        if (!homeByPath.has(filePath)) homeByPath.set(filePath, rootHome);
+  for (const root of new Set(input.roots)) await walk(root, discovered);
+  const uniquePaths = [...new Set(discovered)].sort();
+  if (input.agentId === "codex") {
+    // The primary and existing Extra Codex homes remain one account with
+    // their original, untagged database keys, even when sessions move.
+    const canonical = async (home: string) => {
+      try { return await fs.promises.realpath(home); }
+      catch { return path.resolve(home); }
+    };
+    // Follow the previous scan's sorted paths when aliases share an inode.
+    const primary = new Map<string, string>();
+    for (const root of input.roots.map(root => path.normalize(root)).sort()) {
+      const real = await canonical(path.dirname(root));
+      if (!primary.has(real)) primary.set(real, path.dirname(root));
+    }
+    const overlaps = new Set<string>();
+    const profiles = new Map<string, { account: string; explicit: boolean }>();
+    for (const { home, account } of accountHomes) {
+      if (!path.isAbsolute(home)) continue;
+      const real = await canonical(home);
+      if (!profiles.has(real)) profiles.set(real, { account, explicit: true });
+    }
+    for (const parent of accountRoots) {
+      let entries: import("node:fs").Dirent[];
+      try {
+        entries = await fs.promises.readdir(parent.root, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          discoveryFailed = true;
+          failures.push("A usage directory could not be read.");
+        }
+        continue;
+      }
+      // JS path ordering matches the original directory scan, including
+      // punctuation, mixed case and symlinks pointing to the same profile.
+      const names = entries.filter(e => e.isDirectory() || e.isSymbolicLink()).map(e => e.name + "/").sort();
+      for (const name of names) {
+        const folder = name.slice(0, -1);
+        if (parent.prefix && (!folder.startsWith(parent.prefix) || folder === ".codex-profiles")) continue;
+        const account = folder.slice(parent.prefix?.length ?? 0);
+        if (!account.trim() || /[\\\x00-\x1f]/.test(account)) continue;
+        const directory = path.join(parent.root, folder);
+        const real = await canonical(directory);
+        // Before profiles were configurable, an exact path in both lists
+        // still received its conventional name. A different alias did not.
+        if (primary.has(real)) {
+          if (parent.prefix || primary.get(real) !== directory) continue;
+          overlaps.add(real);
+        }
+        if (!profiles.has(real)) profiles.set(real, { account: Array.from(account).slice(0, 80).join(""), explicit: false });
+        if (!parent.prefix && !legacyTags.has(real)) {
+          // Older provider IDs used the first 80 UTF-16 code units.
+          legacyTags.set(real, homeTagFor(parent.root + "/" + folder.slice(0, 80)));
+        }
       }
     }
-  }
-  const accountDiscovered: string[] = [];
-  // Configured homes are discovered before convention-based parents so a
-  // configured label wins when the same file is reached through both.
-  for (const { account, home } of accountHomes) {
-    const files: string[] = [];
-    await walk(path.join(home, "sessions"), files);
-    await walk(path.join(home, "archived_sessions"), files);
-    files.sort();
-    for (const filePath of files) {
-      if (!accountByPath.has(filePath)) accountByPath.set(filePath, account);
-      if (!homeByPath.has(filePath)) homeByPath.set(filePath, home);
-    }
-    observedHomes.set(homeTagFor(home), account);
-    accountDiscovered.push(...files);
-  }
-  for (const parent of accountRoots) {
-    let accountEntries: import("node:fs").Dirent[] = [];
-    try {
-      accountEntries = await fs.promises.readdir(parent.root, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        discoveryFailed = true;
-        failures.push("A usage directory could not be read.");
-      }
-    }
-    for (const entry of accountEntries) {
-      // Dirent type bits describe the link itself, so a symlinked profile home
-      // is followed here; the inode dedup below keeps an account aliased to the
-      // primary home from being counted twice.
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      if (parent.prefix !== undefined && !entry.name.startsWith(parent.prefix)) continue;
-      const account = entry.name.slice(parent.prefix?.length ?? 0);
-      if (!account) continue;
+    for (const [home, { account, explicit }] of profiles) {
+      if (primary.has(home) && !overlaps.has(home)) continue;
       const files: string[] = [];
-      await walk(path.join(parent.root, entry.name, "sessions"), files);
-      await walk(path.join(parent.root, entry.name, "archived_sessions"), files);
-      files.sort();
-      for (const filePath of files) {
-        if (!accountByPath.has(filePath)) accountByPath.set(filePath, account);
-        if (!homeByPath.has(filePath)) homeByPath.set(filePath, path.join(parent.root, entry.name));
+      const scanHome = primary.get(home) ?? home;
+      await walk(path.join(scanHome, "sessions"), files);
+      await walk(path.join(scanHome, "archived_sessions"), files);
+      if (!explicit && !files.length) continue;
+      const tag = homeTagFor(home);
+      observedHomes.set(tag, account);
+      const legacyTag = legacyTags.get(home);
+      if (legacyTag) legacyByTag.set(tag, legacyTag);
+      for (const filePath of files.sort()) {
+        accountByPath.set(filePath, account);
+        homeByPath.set(filePath, home);
+        if (!overlaps.has(home)) uniquePaths.push(filePath);
       }
-      // A configured label beats a conventional one; a conventional label
-      // still upgrades a home the config left unlabeled.
-      const conventionTag = homeTagFor(path.join(parent.root, entry.name));
-      if (!observedHomes.get(conventionTag)) observedHomes.set(conventionTag, account);
-      accountDiscovered.push(...files);
     }
   }
-  // Primary roots come first so the inode dedup attributes an aliased file to
-  // the primary home; account paths keep discovery order (and dedupe by first
-  // occurrence) so an explicit label beats a convention-discovered one.
-  const uniquePaths = [...new Set(discovered)].sort().concat([...new Set(accountDiscovered)]);
   const nextFiles: Record<string, CacheEntry> = {};
   const allRows = new Map<string, HostUsageAggregate>();
   const allEvents = new Map<string, CachedUsageRow>();
@@ -800,7 +818,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     const reattribute = (rows: CachedUsageRow[]): CachedUsageRow[] => {
       const account = accountByPath.get(filePath);
       const home = homeByPath.get(filePath);
-      return account === undefined && home === undefined ? rows : rows.map((row) => {
+      return input.agentId !== "codex" ? rows : rows.map((row) => {
         const homeTag = home === undefined ? undefined : homeTagFor(home);
         const attributed = { ...row, account: account || undefined, homeTag };
         if (row.eventIdentity) {
@@ -847,6 +865,9 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     for (const [sourceId, prior] of Object.entries(cache.files)) {
       if (nextFiles[sourceId] || !Array.isArray(prior.rows) || !prior.rows.every(validRow)) continue;
       nextFiles[sourceId] = prior;
+      // Keep metadata for a retry. A stale label can resurrect a renamed
+      // account. Primary Codex files have no account to reassign.
+      if (input.agentId === "codex" && prior.rows.some(row => row.homeTag)) continue;
       for (const row of prior.rows) row.eventKey ? mergeEvent(allEvents, row) : add(allRows, row);
     }
   }
@@ -861,7 +882,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     }), { encoding: "utf8", mode: 0o600 });
     await fs.promises.rename(temporaryPath, input.cachePath);
   } catch {
-    failures.push("The metadata-only usage cache could not be updated.");
+    cacheProblem("The metadata-only usage cache could not be updated.");
   }
 
   for (const row of allEvents.values()) add(allRows, row);
@@ -874,10 +895,11 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     changedFileCount,
     reusedFileCount,
     failureCount: failures.length,
+    cacheWarning,
     error: failures[0]?.replace(/[\r\n]+/g, " ").slice(0, 200) ?? null,
     rows,
     homes: input.agentId === "codex"
-      ? [...observedHomes].map(([homeTag, account]) => ({ homeTag, account }))
+      ? [...observedHomes].map(([homeTag, account]) => ({ homeTag, account, legacyTag: legacyByTag.get(homeTag) }))
       : undefined,
   };
   const encoded = zlib.gzipSync(JSON.stringify(result)).toString("base64");
