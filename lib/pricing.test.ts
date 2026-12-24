@@ -233,3 +233,43 @@ it("reuses known and unknown lookups and invalidates them when the catalog chang
   resetPricingCatalog();
   expect(priceFor("local", "unlisted")).toBeNull();
 });
+
+describe("routed model boundaries", () => {
+  it.each(["codebuddy", "ollama-cloud"])("requires a routing suffix even when %s is missing from the catalog", provider => {
+    setPricingCatalog(proxyFixture, "no-route");
+    expect(priceFor(provider, "gpt-5.6-sol")).toBeNull();
+    expect(priceFor(provider, "deepseek-v4.1-flash")).toBeNull();
+  });
+
+  it("keeps a direct price and rejects reseller-only or speculative matches", () => {
+    setPricingCatalog({
+      ...proxyFixture,
+      codebuddy: catalogProvider({ "grok-4.6-ioa": { input: 7, output: 8 } }),
+    }, "routes");
+    expect(resolvePricing("codebuddy", "grok-4.6-ioa")).toMatchObject({
+      modelProviderId: "codebuddy", status: "models-dev-exact", price: { input: 7 },
+    });
+    expect(priceFor("codebuddy", "exclusive-model-ioa")).toBeNull();
+    expect(priceFor("ollama-cloud", "exclusive-model:0731-cloud")).toBeNull();
+    expect(priceFor("codebuddy", "grok-4.6-high-ioa")).toBeNull();
+    expect(priceFor("codebuddy", "grok-4.6-ioa-high")).toBeNull();
+    expect(priceFor("ollama-cloud", "grok-4.6:0731-cloud-high")).toBeNull();
+  });
+
+  it("preserves explicit provider boundaries and handles provider-prefixed routes", () => {
+    setPricingCatalog(proxyFixture, "prefix");
+    expect(resolvePricing("CodeBuddy", "CodeBuddy/GROK-4.6-IOA")).toMatchObject({
+      modelProviderId: "xai", status: "models-dev-alias",
+    });
+    expect(priceFor("openai", "grok-4.6-ioa")).toBeNull();
+    expect(priceFor("constructor", "unknown-model")).toBeNull();
+    expect(priceFor("codebuddy", "constructor-ioa")).toBeNull();
+  });
+
+  it("prefers catalog rates over the DeepSeek fallback, including on routed calls", () => {
+    setPricingCatalog({}, "fallback");
+    expect(priceFor("ollama-cloud", "deepseek-v4.1-flash:0731-cloud")?.input).toBe(0.15);
+    setPricingCatalog({ deepseek: catalogProvider({ "deepseek-v4.1-flash": { input: 9, output: 10 } }) }, "live");
+    expect(priceFor("ollama-cloud", "deepseek-v4.1-flash:0731-cloud")?.input).toBe(9);
+  });
+});

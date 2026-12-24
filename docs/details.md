@@ -21,6 +21,22 @@ Reference for how the [Usage plugin](../README.md) collects, prices, and display
 - Resolve model prices from [models.dev](https://models.dev), refreshed daily at runtime with the bundled snapshot as fallback, without inventing prices for ambiguous models.
 - Sync automatically every 15 minutes or manually from the dashboard.
 
+### Routed model estimates
+
+Usage checks the reported provider's price first. For CodeBuddy models ending in
+`-ioa` and Ollama Cloud models ending in `:…-cloud`, Usage can remove the routing
+suffix and use a single matching first-party rate. Ambiguous matches, bare routed
+names without a direct price, and reseller-only matches stay unpriced. These rules
+also apply to records from custom adapters. They do not enable new collectors.
+
+A catalog price takes priority over the fallback for `deepseek-v4.1-flash`. When
+that price is missing, Usage estimates with the [DeepSeek off-peak rate](https://api-docs.deepseek.com/quick_start/pricing/).
+Daily aggregates cannot distinguish peak hours. These estimates may differ from a bill.
+
+Usage keeps the reported provider alongside the pricing match. That lets a later
+catalog refresh reprice retained usage even if the original log is gone. Older
+records gain this information when their logs are scanned again.
+
 ## Data sources
 
 ### Built-in agents

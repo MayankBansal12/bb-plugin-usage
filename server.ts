@@ -409,13 +409,17 @@ function upsertState(db: Database, machineId: string, agentId: AgentId, status: 
     .run(machineId, agentId, status, now, successful ? now : null, recordCount, error, Number(status === "not-found"));
 }
 
+// Old rows have only the displayed vendor. A rescan supplies the original
+// provider without changing event identity or guessing at missing routes.
+const reportedProviderMigration = "ALTER TABLE usage_events ADD COLUMN reported_provider_id TEXT;";
+
 function upsertSourceEvents(db: Database, source: { id: string; rootReference: string; sha256: string; generation: string }, machine: Machine, agentId: AgentId, records: UsageRecord[], replace = false) {
   const merged = (column: string) => replace ? `excluded.${column}` : `MAX(${column}, excluded.${column})`;
   const insertEvent = db.prepare(`INSERT INTO usage_events (
       event_key, timestamp, day, provider_id, provider_name, model, cost_usd, cache_savings_usd,
       processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens,
-      model_provider_id, model_provider_name, logged_cost_usd, pricing_status, project
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      model_provider_id, model_provider_name, logged_cost_usd, pricing_status, project, reported_provider_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(event_key) DO UPDATE SET timestamp=excluded.timestamp, day=excluded.day, provider_id=excluded.provider_id,
     provider_name=excluded.provider_name, model=excluded.model, project=excluded.project,
     cost_usd=excluded.cost_usd, cache_savings_usd=excluded.cache_savings_usd,
@@ -430,7 +434,7 @@ function upsertSourceEvents(db: Database, source: { id: string; rootReference: s
     -- the first observed value.
     logged_cost_usd=excluded.logged_cost_usd,
     model_provider_id=excluded.model_provider_id, model_provider_name=excluded.model_provider_name,
-    pricing_status=excluded.pricing_status`);
+    reported_provider_id=excluded.reported_provider_id, pricing_status=excluded.pricing_status`);
   const insertMapping = db.prepare("INSERT OR IGNORE INTO usage_event_sources (event_key, source_id) VALUES (?, ?)");
 
   db.transaction(() => {
@@ -444,7 +448,7 @@ function upsertSourceEvents(db: Database, source: { id: string; rootReference: s
       insertEvent.run(
         row.eventKey, row.timestamp, row.day, row.agentId, row.agentName, row.model, row.costUsd, row.cacheSavingsUsd,
         row.processedTokens, row.cachedInputTokens, row.cacheWriteTokens, row.uncachedInputTokens, row.outputTokens,
-        row.modelProviderId, row.modelProviderName, row.loggedCostUsd, row.pricingStatus, row.project,
+        row.modelProviderId, row.modelProviderName, row.loggedCostUsd, row.pricingStatus, row.project, row.reportedProviderId,
       );
       insertMapping.run(row.eventKey, source.id);
     }
@@ -457,7 +461,7 @@ function upsertSourceEvents(db: Database, source: { id: string; rootReference: s
     // Reprice all retained rows, including those absent from the latest scan.
     const retained = db.prepare(`SELECT e.event_key eventKey, e.timestamp, e.day,
       e.provider_id agentId, e.provider_name agentName, e.model_provider_id modelProviderId,
-      e.model_provider_name modelProviderName, s.machine_id machineId, s.machine_name machineName,
+      e.model_provider_name modelProviderName, e.reported_provider_id reportedProviderId, s.machine_id machineId, s.machine_name machineName,
       e.model, e.project, e.cost_usd costUsd, e.logged_cost_usd loggedCostUsd,
       e.pricing_status pricingStatus, e.cache_savings_usd cacheSavingsUsd,
       e.processed_tokens processedTokens, e.cached_input_tokens cachedInputTokens,
@@ -467,10 +471,11 @@ function upsertSourceEvents(db: Database, source: { id: string; rootReference: s
       JOIN usage_sources s ON s.source_id=es.source_id WHERE es.source_id=?`)
       .all(source.id) as UsageRecord[];
     const updatePrice = db.prepare(`UPDATE usage_events SET cost_usd=?, cache_savings_usd=?,
-      pricing_status=? WHERE event_key=?`);
+      pricing_status=?, model_provider_id=?, model_provider_name=? WHERE event_key=?`);
     for (const record of retained) {
       const priced = repriceUsageRecord(record);
-      updatePrice.run(priced.costUsd, priced.cacheSavingsUsd, priced.pricingStatus, record.eventKey);
+      updatePrice.run(priced.costUsd, priced.cacheSavingsUsd, priced.pricingStatus,
+        priced.modelProviderId, priced.modelProviderName, record.eventKey);
     }
   })();
 }
@@ -1070,7 +1075,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration, customStopMigration, missingScansMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration, customStopMigration, missingScansMigration, reportedProviderMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
     since: () => historyStartDay(),

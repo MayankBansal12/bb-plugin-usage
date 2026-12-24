@@ -15,6 +15,8 @@ export type UsageRecord = {
   agentName: string;
   modelProviderId: string;
   modelProviderName: string;
+  // Kept separately from the inferred vendor so a later catalog can reprice the original route.
+  reportedProviderId: string | null;
   machineId: string;
   machineName: string;
   model: string;
@@ -121,8 +123,8 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
   const output = count(input.outputTokens);
   const logged = finite(input.loggedCostUsd);
   const custom = input.agentId.startsWith("custom-");
-  // Keep the reported gateway for future pricing of decorated model names.
-  const modelProviderId = custom ? normalizeProviderId(input.modelProviderId) : pricing.modelProviderId;
+  const reportedProviderId = normalizeProviderId(input.modelProviderId);
+  const modelProviderId = custom ? reportedProviderId : pricing.modelProviderId;
   const money = (value: number) => custom ? value : Number(value.toFixed(6));
   const positiveLogged = logged !== null && (logged > 0 || custom) ? logged : null;
   const loggedOnly = input.costMode === "logged-only";
@@ -140,6 +142,7 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
     day: input.day ?? localDayOf(timestamp),
     agentId: input.agentId,
     agentName: input.agentName,
+    reportedProviderId,
     modelProviderId,
     modelProviderName: modelProviderId === pricing.modelProviderId ? pricing.modelProviderName : modelProviderId,
     machineId: context.machineId,
@@ -161,6 +164,7 @@ export function usageRecord(input: UsageInput, context: ParseContext): UsageReco
 export function repriceUsageRecord(record: UsageRecord): UsageRecord {
   return usageRecord({
     ...record,
+    modelProviderId: record.reportedProviderId ?? record.modelProviderId,
     costMode: record.agentId === "fx" ? "logged-only"
       : record.agentId.startsWith("custom-") || ["kilocode", "opencode", "pi", "prime", "thaura"].includes(record.agentId) ? "logged-or-estimate"
       : "estimate-or-logged",

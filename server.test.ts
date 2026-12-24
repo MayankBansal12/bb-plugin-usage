@@ -166,7 +166,8 @@ describe("Freebuff retirement upgrade", () => {
     let historyBefore: unknown;
     let activeStatesBefore: unknown;
     const history = () => ({
-      events: db.prepare("SELECT * FROM usage_events ORDER BY event_key").all(),
+      events: (db.prepare("SELECT * FROM usage_events ORDER BY event_key").all() as Array<Record<string, unknown>>)
+        .map(({ reported_provider_id: _, ...event }) => event),
       // Later migrations may add empty columns; compare the recorded values.
       sources: (db.prepare("SELECT * FROM usage_sources ORDER BY source_id").all() as Array<Record<string, unknown>>)
         .map(({ scan_revision: _, ...source }) => source),
@@ -1360,7 +1361,7 @@ describe("SQLite collector sync (Devin, Kilo Code)", () => {
         cached_input_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
         uncached_input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
         model_provider_id TEXT NOT NULL DEFAULT 'unknown', model_provider_name TEXT NOT NULL DEFAULT 'Unknown',
-        logged_cost_usd REAL, pricing_status TEXT NOT NULL DEFAULT 'unknown', project TEXT NOT NULL DEFAULT 'Unknown'
+        reported_provider_id TEXT, logged_cost_usd REAL, pricing_status TEXT NOT NULL DEFAULT 'unknown', project TEXT NOT NULL DEFAULT 'Unknown'
       );
       CREATE TABLE usage_sources (
         source_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, machine_name TEXT NOT NULL,
@@ -2069,6 +2070,52 @@ describe("retained usage through the real sync path", () => {
   afterEach(() => resetPricingCatalog());
   const totals = (db: Database) => db.prepare(`SELECT COUNT(*) count, SUM(processed_tokens) tokens,
     SUM(cost_usd) cost FROM usage_events`).get();
+
+  it.each([
+    ["pi", "cliproxy", "gpt-test-high"],
+    ["pi", "codebuddy", "gpt-test-ioa"],
+    ["dsh", "ollama-cloud", "gpt-test:0731-cloud"],
+  ])("keeps %s usage via %s priced on import, rescan and retained history", async (agent, route, model) => {
+    setPricingCatalog(catalog(1000), "route-v1");
+    const state = { rows: [piRow({ modelProviderId: route, model })], failureCount: 0 };
+    const { db, syncAgain } = await bootHarness(state, agent);
+    const dashboard = () => db.prepare(dashboardRecordsSql()).all();
+    try {
+      const expected = { modelProviderId: "openai", pricingStatus: "models-dev-alias", model,
+        costUsd: 1.5, processedTokens: 1500, unknownPricedTokens: 0 };
+      expect(dashboard()).toMatchObject([expected]);
+      await syncAgain();
+      expect(dashboard()).toMatchObject([expected]);
+      state.rows = [];
+      setPricingCatalog(catalog(2000), "route-v2");
+      await syncAgain();
+      expect(dashboard()).toMatchObject([{ ...expected, costUsd: 3 }]);
+      setPricingCatalog({ ...catalog(2000), xai: catalog(3000).openai }, "ambiguous");
+      await syncAgain();
+      expect(dashboard()).toMatchObject([{ modelProviderId: route, costUsd: 0, pricingStatus: "unknown", unknownPricedTokens: 1500 }]);
+      setPricingCatalog(catalog(1000), "route-v3");
+      await syncAgain();
+      expect(dashboard()).toMatchObject([expected]);
+    } finally { db.close(); }
+  });
+
+  it("learns a legacy row's original route on rescan without duplicating the event", async () => {
+    setPricingCatalog(catalog(1000), "legacy");
+    const row = piRow({ modelProviderId: "cliproxy", model: "gpt-test-high" });
+    const state = { rows: [row], failureCount: 0 };
+    const { db, syncAgain } = await bootHarness(state);
+    try {
+      db.exec("UPDATE usage_events SET reported_provider_id=NULL, pricing_status='unknown', cost_usd=0");
+      state.rows = [];
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 1, tokens: 1500, cost: 0 });
+      state.rows = [row];
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 1, tokens: 1500, cost: 1.5 });
+      expect(db.prepare("SELECT reported_provider_id FROM usage_events").get())
+        .toEqual({ reported_provider_id: "cliproxy" });
+    } finally { db.close(); }
+  });
 
   it("preserves the existing Codex source and missing history as archive and custom roots are added", async () => {
     setPricingCatalog(catalog(1000), "codex-archive-v1");
