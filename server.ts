@@ -13,7 +13,7 @@ import { openCodeGoUsageCommand, extractOpenCodeGoFingerprint, parseOpenCodeGoUs
 import {
   compressedHostJsonCollectorScript,
   extractHostJsonScan,
-  type HostJsonAgentId,
+  type HostJsonAgentId, type HostJsonScanResult,
 } from "./lib/host-json-collector";
 import { compressedDevinCollectorScript } from "./lib/devin-sqlite-collector";
 import { compressedKilocodeCollectorScript } from "./lib/kilocode-sqlite-collector";
@@ -112,6 +112,7 @@ type CollectorSettings = {
   piSessionRoots: string;
   primeSessionRoots: string;
   codexProfileHomes?: string;
+  discoverCodexSiblings?: boolean;
 };
 
 const AGENTS: ReadonlyArray<{ id: BuiltinAgentId; name: string }> = BUILTIN_AGENTS.map(({ id, name }) => ({ id, name }));
@@ -353,7 +354,6 @@ const scanRevisionMigration = `ALTER TABLE usage_sources ADD COLUMN scan_revisio
 // Rescans normally keep per-counter maxima, so the first complete scan at a
 // new revision replaces the buckets it reports instead.
 const CODEX_SCAN_REVISION = 1;
-const codexAttributionMigration = `ALTER TABLE usage_sources ADD COLUMN attribution TEXT;`;
 
 function opaqueId(...parts: string[]) {
   return createHash("sha256").update(parts.join("\0")).digest("hex");
@@ -396,21 +396,18 @@ function primeRoots(home: string, configured: string) {
   }))];
 }
 
-// Entries are `name=path` or a bare CODEX_HOME path whose basename becomes the
-// account label; a home literally named "codex" stays untagged so a relocated
-// primary home merges into the base Codex agent. A `=` only separates a label
-// when the prefix is pathless, so a bare path containing "=" still parses.
-function codexAccountHomes(value: string, home: string): Array<{ account: string; home: string }> {
+// Resolve paths on each machine. A path containing "=" is not a label.
+export function codexAccountHomes(value: string, home: string) {
   const seen = new Set<string>();
   const homes: Array<{ account: string; home: string }> = [];
   for (const part of value.split(/[;\n]/)) {
-    const separator = part.indexOf("=");
-    const named = separator > 0 && !part.slice(0, separator).includes("/");
-    const resolved = normalizeRoot(expandHome(named ? part.slice(separator + 1) : part, home));
-    if (!resolved || seen.has(resolved)) continue;
-    seen.add(resolved);
-    const account = (named ? part.slice(0, separator).trim() : resolved.slice(resolved.lastIndexOf("/") + 1)).slice(0, 80);
-    homes.push({ account: account === "codex" ? "" : account, home: resolved });
+    const named = /^([^=\/\\]+)=(.*)$/.exec(part.trim());
+    const path = expandHome(named ? named[2]! : part, home).replace(/[\/\\]+$/, "");
+    if (!/^(?:\/|[a-z]:[\/\\]|\\\\)/i.test(path) || seen.has(path)) continue;
+    const label = (named ? named[1]! : path.split(/[\/\\]/).pop()!).trim();
+    if (!label || /[\x00-\x1f]/.test(label)) continue;
+    seen.add(path);
+    homes.push({ account: label === "codex" ? "" : Array.from(label).slice(0, 80).join(""), home: path });
   }
   return homes;
 }
@@ -505,221 +502,35 @@ function upsertSourceEvents(db: Database, source: { id: string; rootReference: s
   })();
 }
 
-// The last-seen home tag→label map is persisted on the scan's source row so a
-// rename (same home, different label) can be told apart from an added or
-// removed profile. Entries for removed homes are kept, so re-adding the home
-// under a new label is still recognised as a rename of its retained history.
-// Snapshots written before keys were tags hold raw home paths; they fold into
-// tags so a rename recorded by an intermediate build still resolves.
-function codexAttributionSnapshot(stored: string | null | undefined, current: Map<string, string>) {
-  const merged: Record<string, string> = {};
-  try {
-    const parsed: unknown = JSON.parse(stored ?? "{}");
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [home, account] of Object.entries(parsed)) {
-        if (typeof account === "string") merged[home.includes("/") ? codexHomeTag(home) : home] = account;
-      }
-    }
-  } catch { /* An unreadable snapshot just means no renames can be proven. */ }
-  for (const [tag, account] of current) merged[tag] = account;
-  return merged;
-}
-
-type CodexBucketRow = {
-  eventKey: string; agentId: string; processedTokens: number; cachedInputTokens: number; cacheWriteTokens: number;
-  uncachedInputTokens: number; outputTokens: number; loggedCostUsd: number | null;
-  costUsd: number; cacheSavingsUsd: number;
-};
-
-const codexBucketRowColumns = `e.event_key eventKey, e.provider_id agentId, e.processed_tokens processedTokens,
-  e.cached_input_tokens cachedInputTokens, e.cache_write_tokens cacheWriteTokens,
-  e.uncached_input_tokens uncachedInputTokens, e.output_tokens outputTokens,
-  e.logged_cost_usd loggedCostUsd, e.cost_usd costUsd, e.cache_savings_usd cacheSavingsUsd`;
-
-// Applies key rewrites with the same per-column MAX merge insertEvent uses,
-// so folding a renamed or newly-tagged row into an existing bucket mirrors
-// how a rescan would merge the same content. `drop` removes a row entirely:
-// an untagged bucket that several tagged siblings now split is unassignable
-// and already covered by the fresh scan, so keeping it would double count.
-// Merged buckets are repriced afterwards: the folded column maxima can total
-// more than either input row, so keeping a merged cost would understate it.
-function applyCodexKeyRewrites(db: Database, sourceId: string, rewrites: Array<{ key: string; nextKey?: string; to?: string; row: CodexBucketRow; drop?: boolean }>) {
-  if (rewrites.length === 0) return;
-  const targetRow = db.prepare(`SELECT event_key eventKey, processed_tokens processedTokens,
-    cached_input_tokens cachedInputTokens, cache_write_tokens cacheWriteTokens,
-    uncached_input_tokens uncachedInputTokens, output_tokens outputTokens,
-    logged_cost_usd loggedCostUsd, cost_usd costUsd, cache_savings_usd cacheSavingsUsd
-    FROM usage_events WHERE event_key=?`);
-  const mergeInto = db.prepare(`UPDATE usage_events SET
-      processed_tokens=?, cached_input_tokens=?, cache_write_tokens=?, uncached_input_tokens=?,
-      output_tokens=?, logged_cost_usd=?
-    WHERE event_key=?`);
-  const relabel = db.prepare("UPDATE usage_events SET event_key=?, provider_id=?, provider_name=? WHERE event_key=?");
-  const carryMappings = db.prepare("INSERT OR IGNORE INTO usage_event_sources (event_key, source_id) SELECT ?, source_id FROM usage_event_sources WHERE event_key=?");
-  const dropMappings = db.prepare("DELETE FROM usage_event_sources WHERE event_key=?");
-  const dropEvent = db.prepare("DELETE FROM usage_events WHERE event_key=?");
-  // Same record shape upsertSourceEvents uses to reprice retained rows.
-  const recordFor = db.prepare(`SELECT e.event_key eventKey, e.timestamp, e.day,
-    e.provider_id agentId, e.provider_name agentName, e.model_provider_id modelProviderId,
-    e.model_provider_name modelProviderName, s.machine_id machineId, s.machine_name machineName,
-    e.model, e.project, e.cost_usd costUsd, e.logged_cost_usd loggedCostUsd,
-    e.pricing_status pricingStatus, e.cache_savings_usd cacheSavingsUsd,
-    e.processed_tokens processedTokens, e.cached_input_tokens cachedInputTokens,
-    e.cache_write_tokens cacheWriteTokens, e.uncached_input_tokens uncachedInputTokens,
-    e.output_tokens outputTokens FROM usage_events e
-    JOIN usage_event_sources es ON es.event_key=e.event_key
-    JOIN usage_sources s ON s.source_id=es.source_id
-    WHERE e.event_key=? AND es.source_id=?`);
-  const updatePrice = db.prepare(`UPDATE usage_events SET cost_usd=?, cache_savings_usd=?,
-    pricing_status=? WHERE event_key=?`);
-
-  db.transaction(() => {
-    const mergedKeys: string[] = [];
-    for (const { key, nextKey, to, row, drop } of rewrites) {
-      if (drop) {
-        dropMappings.run(key);
-        dropEvent.run(key);
-        continue;
-      }
-      const target = targetRow.get(nextKey!) as CodexBucketRow | undefined;
-      if (target) {
-        // The new label already owns the bucket: fold the row into it. Totals
-        // follow the merged per-column maxima, as insertEvent computes them.
-        const cached = Math.max(target.cachedInputTokens, row.cachedInputTokens);
-        const writes = Math.max(target.cacheWriteTokens, row.cacheWriteTokens);
-        const uncached = Math.max(target.uncachedInputTokens, row.uncachedInputTokens);
-        const output = Math.max(target.outputTokens, row.outputTokens);
-        const logged = row.loggedCostUsd === null ? target.loggedCostUsd
-          : target.loggedCostUsd === null ? row.loggedCostUsd
-            : Math.max(target.loggedCostUsd, row.loggedCostUsd);
-        mergeInto.run(cached + writes + uncached + output, cached, writes, uncached, output, logged, nextKey!);
-        mergedKeys.push(nextKey!);
-      } else {
-        relabel.run(nextKey!, to!, to === "codex" ? "Codex" : `Codex (${to!.slice(6)})`, key);
-      }
-      carryMappings.run(nextKey!, key);
-      dropMappings.run(key);
-      dropEvent.run(key);
-    }
-    for (const key of mergedKeys) {
-      const record = recordFor.get(key, sourceId) as UsageRecord | undefined;
-      if (record === undefined) continue;
-      const priced = repriceUsageRecord(record);
-      updatePrice.run(priced.costUsd, priced.cacheSavingsUsd, priced.pricingStatus, key);
-    }
-  })();
-}
-
-// Rewrites rows produced by a renamed profile home to the new label. The
-// bucket key's trailing home tag scopes the rewrite to that home only, so
-// homes sharing a label and unlabeled homes never have their buckets moved
-// wholesale. Attribution is keyed by home tag so convention-discovered homes
-// rename exactly like configured ones.
-function relabelRenamedCodexAccounts(db: Database, sourceId: string, attribution: Map<string, string>) {
-  const source = db.prepare("SELECT attribution FROM usage_sources WHERE source_id=?").get(sourceId) as { attribution: string | null } | undefined;
-  const previous = codexAttributionSnapshot(source?.attribution, new Map());
-  const renames: Array<{ tag: string; from: string; to: string }> = [];
-  for (const [tag, account] of attribution) {
-    const before = previous[tag];
-    if (before !== undefined && before !== account) {
-      renames.push({ tag, from: before ? `codex-${before}` : "codex", to: account ? `codex-${account}` : "codex" });
-    }
+// Only ~/.codex-profiles/<name> supplied named accounts before this change.
+// Bind those rows to that exact home on first observation. Never infer overlap
+// from project, date, token counts or the number of similarly named profiles.
+function reconcileCodexProfiles(db: Database, sourceId: string, home: string, homes: NonNullable<HostJsonScanResult["homes"]>) {
+  if (!homes.length) return;
+  const labels = new Map(homes.map(h => [h.homeTag, h.account]));
+  const aliases = new Map<string, string | null>();
+  for (const { legacyTag, homeTag } of homes) {
+    if (legacyTag) aliases.set(legacyTag, aliases.has(legacyTag) ? null : homeTag);
   }
-  if (renames.length === 0) return;
-
-  const staleRows = db.prepare(`SELECT ${codexBucketRowColumns}
+  const rows = db.prepare(`SELECT e.event_key key, e.provider_id agent
     FROM usage_events e JOIN usage_event_sources es ON es.event_key=e.event_key
-    WHERE es.source_id=? AND substr(e.event_key, 1, ?) = ? AND substr(e.event_key, -13) = ?`);
-  const stageEvent = db.prepare("UPDATE usage_events SET event_key=? WHERE event_key=?");
-  const stageMapping = db.prepare("UPDATE usage_event_sources SET event_key=? WHERE event_key=?");
-
-  db.transaction(() => {
-    // Stage every renamed row under a sentinel key before any final write:
-    // rows produced by an earlier rename must not be picked up again when
-    // labels chain (A→B and B→C) or swap (A→B and B→A) in one config edit.
-    const staged: Array<{ stagedKey: string; nextKey: string; to: string; row: CodexBucketRow }> = [];
-    for (const { tag, from, to } of renames) {
-      const prefix = `${from}:`;
-      for (const row of staleRows.all(sourceId, prefix.length, prefix, `:${tag}`) as CodexBucketRow[]) {
-        if (row.eventKey.slice(prefix.length).split(":").length !== 6) continue;
-        const stagedKey = `\0relabel:${row.eventKey}`;
-        stageEvent.run(stagedKey, row.eventKey);
-        stageMapping.run(stagedKey, row.eventKey);
-        staged.push({ stagedKey, nextKey: `${to}:${row.eventKey.slice(prefix.length)}`, to, row });
-      }
-    }
-    applyCodexKeyRewrites(db, sourceId, staged.map(({ stagedKey, nextKey, to, row }) => ({ key: stagedKey, nextKey, to, row })));
-  })();
-}
-
-// Rows persisted before keys carried a home tag get one appended when their
-// label resolves to exactly one known home — configured or observed by the
-// scan — with the primary home as the fallback for the unlabeled prefix.
-// Legacy rows whose label resolves to several homes are already represented
-// by tagged siblings. Adopted rows whose label resolves to no home are
-// upgrade leftovers:
-// a single tagged sibling (a renamed home still emitting the same bucket)
-// absorbs the row, while several siblings prove the old bucket merged content
-// the fresh scan already splits, so the untagged row is dropped rather than
-// double counted. Other unresolvable stable-source rows retain their history.
-function normalizeCodexHomeKeys(db: Database, sourceId: string, attribution: Map<string, string>, primaryHomeTag: string, adoptedKeys: Set<string>) {
-  const tagsByLabel = new Map<string, string[]>();
-  for (const [tag, account] of attribution) {
-    const list = tagsByLabel.get(account) ?? [];
-    list.push(tag);
-    tagsByLabel.set(account, list);
+    WHERE es.source_id=? AND (e.event_key GLOB 'codex@*' OR e.provider_id GLOB 'codex-*')`)
+    .all(sourceId) as Array<{ key: string; agent: string }>;
+  const update = db.prepare("UPDATE usage_events SET event_key=?, provider_id=?, provider_name=? WHERE event_key=?");
+  const remap = db.prepare("UPDATE usage_event_sources SET event_key=? WHERE source_id=? AND event_key=?");
+  for (const { key, agent } of rows) {
+    const legacy = key.startsWith(agent + ":");
+    const tag = legacy ? aliases.get(codexHomeTag(`${home}/.codex-profiles/${agent.slice(6)}`)) : key.slice(6, 18);
+    if (tag === null) throw new Error("Multiple Codex profile folders match the same legacy account. Give them unique folder names.");
+    if (!tag) continue;
+    const label = labels.get(tag);
+    if (label === undefined) continue;
+    const next = label ? `codex-${label}` : "codex";
+    if (!legacy && next === agent) continue;
+    const nextKey = legacy ? `codex@${tag}${key.slice(agent.length)}` : key;
+    update.run(nextKey, next, label ? `Codex (${label})` : "Codex", key);
+    if (legacy) remap.run(nextKey, sourceId, key);
   }
-  const rows = db.prepare(`SELECT ${codexBucketRowColumns}
-    FROM usage_events e JOIN usage_event_sources es ON es.event_key=e.event_key WHERE es.source_id=?`)
-    .all(sourceId) as CodexBucketRow[];
-  const taggedSiblings = db.prepare(`SELECT DISTINCT event_key eventKey FROM usage_events
-    WHERE instr(event_key, ?) > 0 AND event_key <> ?
-      AND (provider_id='codex' OR provider_id LIKE 'codex-%')`);
-  const rewrites: Array<{ key: string; nextKey?: string; to?: string; row: CodexBucketRow; drop?: boolean }> = [];
-  for (const row of rows) {
-    // The account label may contain colons, but components after the agent id
-    // are URI encoded. A project can look like a twelve-character home tag.
-    if (row.eventKey.slice(row.agentId.length + 1).split(":").length !== 5) continue;
-    const label = row.eventKey.startsWith("codex:") ? "" : row.eventKey.startsWith("codex-") ? row.eventKey.slice(6, row.eventKey.indexOf(":")) : null;
-    if (label === null) continue;
-    const candidates = label === "" ? (tagsByLabel.get("") ?? [primaryHomeTag]) : (tagsByLabel.get(label) ?? []);
-    if (candidates.length === 1) {
-      rewrites.push({ key: row.eventKey, nextKey: `${row.eventKey}:${candidates[0]}`, to: label ? `codex-${label}` : "codex", row });
-      continue;
-    }
-    if (candidates.length === 0 && !adoptedKeys.has(row.eventKey)) continue;
-    const siblings = taggedSiblings.all(`${row.eventKey.slice(row.eventKey.indexOf(":"))}:`, row.eventKey) as Array<{ eventKey: string }>;
-    if (siblings.length === 1) {
-      if (adoptedKeys.has(row.eventKey)) rewrites.push({ key: row.eventKey, nextKey: siblings[0].eventKey, row });
-    } else if (siblings.length > 1) {
-      rewrites.push({ key: row.eventKey, row, drop: true });
-    }
-  }
-  applyCodexKeyRewrites(db, sourceId, rewrites);
-}
-
-// Builds before source attribution put the whole Codex scan on a
-// config-derived source id, so its replacements delete the old source. Adopt
-// any such leftover source's event mappings into the stable scan source to
-// keep its retained history alive, and return the adopted event keys so the
-// caller can treat their unresolvable buckets as upgrade leftovers.
-function adoptLegacyCodexSources(db: Database, machineId: string, sourceId: string) {
-  const legacy = db.prepare(`SELECT source_id id FROM usage_sources
-    WHERE machine_id=? AND provider_id='codex' AND source_id<>` + "?")
-    .all(machineId, sourceId) as Array<{ id: string }>;
-  const adopted = new Set<string>();
-  db.transaction(() => {
-    for (const { id } of legacy) {
-      for (const { key } of db.prepare("SELECT event_key key FROM usage_event_sources WHERE source_id=?").all(id) as Array<{ key: string }>) {
-        adopted.add(key);
-      }
-      db.prepare(`INSERT OR IGNORE INTO usage_event_sources (event_key, source_id)
-        SELECT event_key, ? FROM usage_event_sources WHERE source_id=?`).run(sourceId, id);
-      db.prepare("DELETE FROM usage_event_sources WHERE source_id=?").run(id);
-      db.prepare("DELETE FROM usage_sources WHERE source_id=?").run(id);
-    }
-  })();
-  return adopted;
 }
 
 function deleteOrphanEvents(db: Database) {
@@ -811,7 +622,7 @@ async function syncJsonAgent(
     // configured homes. The scan tags their rows with the account name so
     // each account stays a distinct agent.
     const accountRoots = agentId === "codex"
-      ? [{ root: `${home}/.codex-profiles` }, { root: home, prefix: ".codex-" }]
+      ? [{ root: `${home}/.codex-profiles` }, ...(settings.discoverCodexSiblings ? [{ root: home, prefix: ".codex-" }] : [])]
       : undefined;
     const accountHomes = agentId === "codex" ? codexAccountHomes(settings.codexProfileHomes ?? "", home) : undefined;
     const output = await runHostCommand(bb, machine, jsonAgentCommand({
@@ -827,6 +638,7 @@ async function syncJsonAgent(
     });
     const scan = extractHostJsonScan(output);
     if (scan.agentId !== agentId) throw new Error(`Host usage scan returned ${scan.agentId} data for ${agentId}.`);
+    if (scan.cacheWarning) bb.log.warn(`${machine.name}/${agentId}: ${scan.cacheWarning}`);
     const aggregateJson = JSON.stringify(scan.rows);
     const records = parseHostUsageAggregates(aggregateJson, agentId, {
       machineId: machine.id,
@@ -841,32 +653,21 @@ async function syncJsonAgent(
       .get(sourceId) as { revision: number | null } | undefined)?.revision ?? 0;
     // Buckets absent from the scan are kept: their logs may have been deleted.
     const replace = agentId === "codex" && complete && revision < CODEX_SCAN_REVISION;
-    // Home tag → label for this scan: the collector reports every home it
-    // observed (including convention-discovered ones); configured homes win
-    // ties because their explicit label outranks a conventional one.
-    const codexAttribution = new Map<string, string>();
-    for (const entry of scan.homes ?? []) codexAttribution.set(entry.homeTag, entry.account);
-    for (const { home, account } of accountHomes ?? []) codexAttribution.set(codexHomeTag(home), account);
-    // A renamed profile label rewrites its rows' keys/provider in place: the
-    // source stays stable, so retained history survives and the new label's
-    // rows merge into the relabeled buckets instead of duplicating them.
-    if (agentId === "codex") relabelRenamedCodexAccounts(db, sourceId, codexAttribution);
-    upsertSourceEvents(db, {
-      id: sourceId,
-      rootReference: opaqueId(...roots),
-      sha256: createHash("sha256").update(aggregateJson).digest("hex"),
-      generation,
-    }, machine, agentId, records, replace);
-    if (replace) db.prepare("UPDATE usage_sources SET scan_revision=? WHERE source_id=?").run(CODEX_SCAN_REVISION, sourceId);
-    if (agentId === "codex") {
-      const adoptedKeys = adoptLegacyCodexSources(db, machine.id, sourceId);
-      normalizeCodexHomeKeys(db, sourceId, codexAttribution, codexHomeTag(`${home}/.codex`), adoptedKeys);
-      db.prepare("UPDATE usage_sources SET attribution=? WHERE source_id=?")
-        .run(JSON.stringify(codexAttributionSnapshot(
-          (db.prepare("SELECT attribution FROM usage_sources WHERE source_id=?").get(sourceId) as { attribution: string | null } | undefined)?.attribution,
-          codexAttribution)), sourceId);
-    }
-    reconcileSources(db, machine.id, agentId, generation);
+    // A partial profile scan cannot safely establish ownership. Leave the
+    // previous snapshot intact and retry on the next successful sync.
+    if (agentId !== "codex" || complete) db.transaction(() => {
+      if (agentId === "codex") {
+        reconcileCodexProfiles(db, sourceId, home, scan.homes ?? []);
+      }
+      upsertSourceEvents(db, {
+        id: sourceId,
+        rootReference: opaqueId(...roots),
+        sha256: createHash("sha256").update(aggregateJson).digest("hex"),
+        generation,
+      }, machine, agentId, records, replace);
+      if (replace) db.prepare("UPDATE usage_sources SET scan_revision=? WHERE source_id=?").run(CODEX_SCAN_REVISION, sourceId);
+      reconcileSources(db, machine.id, agentId, generation);
+    })();
 
     const recordCount = countForMachine(db, machine.id, agentId);
     // "not-found": the scan finished but this machine has no logs for the agent.
@@ -1327,6 +1128,18 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Optional semicolon-separated Codex home directories. Scans sessions and archived_sessions in each. The default ~/.codex and ~/.codex-profiles/* homes are always scanned.",
       default: "",
     },
+    codexProfileHomes: {
+      type: "string",
+      label: "Extra Codex profile homes",
+      description: "Separate accounts with semicolons, e.g. Work=~/work-codex; Personal=~/personal-codex. A bare path uses its folder name. Extra Codex homes stay grouped under Codex.",
+      default: "",
+    },
+    discoverCodexSiblings: {
+      type: "boolean",
+      label: "Discover sibling Codex profiles",
+      description: "Scan ~/.codex-* folders as separate accounts. Leave off if those folders contain backups. Named profiles and ~/.codex-profiles/* are scanned independently.",
+      default: false,
+    },
     piSessionRoots: {
       type: "string",
       label: "Extra Pi session roots",
@@ -1339,15 +1152,9 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Optional semicolon-separated absolute session directories. The default ~/.prime/agent/sessions and its recursive-agent artifacts are always scanned.",
       default: "",
     },
-    codexProfileHomes: {
-      type: "string",
-      label: "Extra Codex profile homes",
-      description: "Optional semicolon-separated CODEX_HOME directories for extra Codex accounts, as name=path or bare paths (the basename becomes the account label). ~/.codex, ~/.codex-profiles/*, and ~/.codex-* are always scanned.",
-      default: "",
-    },
   });
   const db = bb.storage.database();
-  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration, customStopMigration, missingScansMigration, reportedProviderMigration, codexAttributionMigration]);
+  bb.storage.migrate(db, [migration, pricingMigration, syncMetadataMigration, multiAgentMigration, pricingCatalogMigration, projectMigration, openCodeGoLimitsMigration, openCodeGoFingerprintMigration, grokLimitsMigration, freebuffRetirementMigration, scanRevisionMigration, customSourcesMigration, customSourceLogoMigration, trackedAgentsMigration, agentLogosMigration, customStopMigration, missingScansMigration, reportedProviderMigration]);
   activateCachedCatalog(db);
   const customSources = createCustomSources(bb, db, {
     since: () => historyStartDay(),

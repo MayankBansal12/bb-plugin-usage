@@ -16,7 +16,7 @@ vi.mock("@get-bb/plugin-sdk", async (importOriginal) => ({
 }));
 
 import plugin, {
-  rpcContract, dashboardRecordsSql, devinCommand, extractOpenCodeJson, jsonAgentRoots, loadProviderLimits, loadCodexResetCredits, loadStoredOpenCodeGoLimits,
+  codexAccountHomes, rpcContract, dashboardRecordsSql, devinCommand, extractOpenCodeJson, jsonAgentRoots, loadProviderLimits, loadCodexResetCredits, loadStoredOpenCodeGoLimits,
   kilocodeCommand, openCodeCommand, openCodeSql, openCodeV2Sql, runHostCommand, syncDevin, syncKilocode, syncOpenCode, syncOpenCodeGo,
 } from "./server";
 import { codexHomeTag } from "./collectors";
@@ -84,6 +84,15 @@ describe("JSON agent roots", () => {
       "/home/user/.copilot/session-state",
     ]);
   });
+  it("extracts profile labels without exposing Windows or POSIX paths", () => {
+    expect(codexAccountHomes(String.raw`C:\Users\private\work; /tmp/dir=a; other=~/extra; relative; a/b=relative`, "/home/user"))
+      .toEqual([
+        { account: "work", home: String.raw`C:\Users\private\work` },
+        { account: "dir=a", home: "/tmp/dir=a" },
+        { account: "other", home: "/home/user/extra" },
+      ]);
+  });
+
   it("includes active and archived Codex sessions", () => {
     expect(jsonAgentRoots("/home/user", "codex", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.codex/sessions",
@@ -103,7 +112,7 @@ describe("JSON agent roots", () => {
   });
 
   it("points Antigravity at the provider bridge's own usage log", () => {
-    expect(jsonAgentRoots("/home/user", "antigravity", { piSessionRoots: "", primeSessionRoots: "", codexProfileHomes: "" })).toEqual([
+    expect(jsonAgentRoots("/home/user", "antigravity", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.antigravity-acp/usage.jsonl",
     ]);
   });
@@ -115,7 +124,7 @@ describe("JSON agent roots", () => {
   });
 
   it("includes Prime root and recursive-agent sessions", () => {
-    expect(jsonAgentRoots("/home/user", "prime", { piSessionRoots: "", primeSessionRoots: "", codexProfileHomes: "" })).toEqual([
+    expect(jsonAgentRoots("/home/user", "prime", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.prime/agent/sessions",
       "/home/user/.prime/agent/session-artifacts",
     ]);
@@ -125,7 +134,6 @@ describe("JSON agent roots", () => {
     expect(jsonAgentRoots("/home/user", "prime", {
       piSessionRoots: "",
       primeSessionRoots: "~/prime-sessions; /var/lib/prime/sessions/",
-      codexProfileHomes: "",
     })).toEqual([
       "/home/user/.prime/agent/sessions",
       "/home/user/.prime/agent/session-artifacts",
@@ -137,7 +145,7 @@ describe("JSON agent roots", () => {
   });
 
   it("includes the bb pi provider bridge session directory by default", () => {
-    expect(jsonAgentRoots("/home/user", "pi", { piSessionRoots: "", primeSessionRoots: "", codexProfileHomes: "" })).toEqual([
+    expect(jsonAgentRoots("/home/user", "pi", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.pi/agent/sessions",
       "/home/user/.bb/pi-bridge-sessions",
     ]);
@@ -147,7 +155,6 @@ describe("JSON agent roots", () => {
     expect(jsonAgentRoots("/home/user", "pi", {
       piSessionRoots: "~/.prime/agent; ~/.prime/agent/sessions; ~/.prime/agent/session-artifacts; /data/pi; /data/prime/sessions",
       primeSessionRoots: "/data/prime/sessions",
-      codexProfileHomes: "",
     })).toEqual([
       "/home/user/.pi/agent/sessions",
       "/home/user/.bb/pi-bridge-sessions",
@@ -173,7 +180,7 @@ describe("Freebuff retirement upgrade", () => {
         .map(({ reported_provider_id: _, ...event }) => event),
       // Later migrations may add empty columns; compare the recorded values.
       sources: (db.prepare("SELECT * FROM usage_sources ORDER BY source_id").all() as Array<Record<string, unknown>>)
-        .map(({ scan_revision: _, attribution: _attribution, ...source }) => source),
+        .map(({ scan_revision: _, ...source }) => source),
       mappings: db.prepare("SELECT * FROM usage_event_sources ORDER BY event_key, source_id").all(),
     });
     const activeStates = () => db.prepare("SELECT * FROM usage_sync_state WHERE provider_id <> 'freebuff' ORDER BY machine_id, provider_id").all();
@@ -431,7 +438,7 @@ describe("sync RPC", () => {
     let handlers: { sync: () => unknown } | undefined;
 
     const bb = {
-      settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "", codexProfileHomes: "" }) })) },
+      settings: { define: vi.fn(() => ({ get: async () => ({ piSessionRoots: "", primeSessionRoots: "" }) })) },
       cli: { register: vi.fn() },
       storage: {
         database: vi.fn(() => db),
@@ -564,7 +571,7 @@ describe("sync RPC", () => {
     db.close();
   });
 
-  it("collects Codex profile accounts as separate dashboard agents", async () => {
+  it.each([false, true])("collects Codex profiles with sibling discovery set to %s", async (siblings) => {
     const db = new Database(":memory:");
     let handlers: {
       sync: () => unknown;
@@ -616,7 +623,7 @@ describe("sync RPC", () => {
         define: vi.fn(() => ({
           get: async () => ({
             piSessionRoots: "", primeSessionRoots: "",
-            codexProfileHomes: "work=/data/work; ~/extra; /alt/codex",
+            discoverCodexSiblings: siblings, codexProfileHomes: "work=/data/work; ~/extra; /alt/codex",
           }),
         })),
       },
@@ -656,7 +663,7 @@ describe("sync RPC", () => {
       roots: ["/home/user/.codex/sessions", "/home/user/.codex/archived_sessions"],
       accountRoots: [
         { root: "/home/user/.codex-profiles" },
-        { root: "/home/user", prefix: ".codex-" },
+        ...(siblings ? [{ root: "/home/user", prefix: ".codex-" }] : []),
       ],
       // work is named explicitly, ~/extra gets its basename, and the bare
       // /alt/codex home stays untagged so it merges into the base Codex agent.
@@ -2039,18 +2046,6 @@ describe("retained usage through the real sync path", () => {
     return { day: DAY, modelProviderId: "openai", model: "gpt-test", project: "proj", loggedCostUsd: null,
       uncachedInputTokens: 1000, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 500, ...overrides };
   }
-  function insertRetainedCodexBucket(db: Database.Database, project: string, tokens = 1500) {
-    const source = db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='codex'").get() as { id: string };
-    const key = `codex:host-1:${DAY}:openai:gpt-test:${project}`;
-    db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-      cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-      uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-      logged_cost_usd, pricing_status, project)
-      VALUES (?, ?, ?, 'codex', 'Codex', 'gpt-test', ?, 0, ?, 0, 0, ?, 500,
-        'openai', 'OpenAI', NULL, 'estimated', ?)`).run(key, `${DAY}T00:00:00.000Z`, DAY, tokens / 1000, tokens, tokens - 500, project);
-    db.prepare("INSERT INTO usage_event_sources (event_key, source_id) VALUES (?, ?)").run(key, source.id);
-    return key;
-  }
   function fakeHostScanOutputWith(agentId: string, rows: Array<Record<string, unknown>>, failureCount: number, homes?: Array<{ homeTag: string; account: string }>) {
     const scan = { agentId, fileCount: 1, changedFileCount: 1, reusedFileCount: 0, failureCount, error: null, rows, homes };
     const encoded = gzipSync(Buffer.from(JSON.stringify(scan))).toString("base64");
@@ -2087,7 +2082,10 @@ describe("retained usage through the real sync path", () => {
       hosts: hostWorker((command) => {
         const agentId = agentIdFromCommand(command);
         const text = agentId === targetAgent
-          ? fakeHostScanOutputWith(targetAgent, state.rows, state.failureCount, state.homes)
+          ? fakeHostScanOutputWith(targetAgent, state.rows, state.failureCount, state.homes ??
+            codexAccountHomes(state.codexProfileHomes ?? "", "/home/user").map(({ home, account }) => ({
+              homeTag: codexHomeTag(home), account,
+            })))
           : fakeHostScanOutput(agentId ?? "codex", []);
         return text;
       }),
@@ -2184,14 +2182,13 @@ describe("retained usage through the real sync path", () => {
 
   it("replaces inflated Codex buckets once on the first complete scan after the dedup fix", async () => {
     setPricingCatalog(catalog(1000), "codex-revision-v1");
-    const homeTag = codexHomeTag("/home/user/.codex");
-    const state = { rows: [piRow({ homeTag }), piRow({ homeTag, project: "copied-only" })], failureCount: 0 };
+    const state = { rows: [piRow(), piRow({ project: "copied-only" })], failureCount: 0 };
     const { db, syncAgain } = await bootHarness(state, "codex");
     try {
       // A database written before the fix has no revision on its Codex source.
       db.prepare("UPDATE usage_sources SET scan_revision=NULL").run();
       expect(totals(db)).toEqual({ count: 2, tokens: 3000, cost: 3 });
-      state.rows = [piRow({ homeTag, uncachedInputTokens: 400, outputTokens: 100 })];
+      state.rows = [piRow({ uncachedInputTokens: 400, outputTokens: 100 })];
       state.failureCount = 1;
       await syncAgain();
       expect(totals(db)).toEqual({ count: 2, tokens: 3000, cost: 3 });
@@ -2199,7 +2196,7 @@ describe("retained usage through the real sync path", () => {
       await syncAgain();
       // The reported bucket drops to the corrected value; the absent one is kept.
       expect(totals(db)).toEqual({ count: 2, tokens: 2000, cost: 2 });
-      state.rows = [piRow({ homeTag, uncachedInputTokens: 300, outputTokens: 100 })];
+      state.rows = [piRow({ uncachedInputTokens: 300, outputTokens: 100 })];
       await syncAgain();
       expect(totals(db)).toEqual({ count: 2, tokens: 2000, cost: 2 });
     } finally { db.close(); }
@@ -2208,7 +2205,7 @@ describe("retained usage through the real sync path", () => {
   it("replaces history attributed to an old configured Codex profile label", async () => {
     setPricingCatalog(catalog(1000), "codex-profile-rename-v1");
     const state = {
-      rows: [piRow({ account: "work" })], failureCount: 0,
+      rows: [piRow({ homeTag: codexHomeTag("/profiles/shared"), account: "work" })], failureCount: 0,
       codexProfileHomes: "work=/profiles/shared",
     };
     const { db, syncAgain } = await bootHarness(state, "codex");
@@ -2216,7 +2213,7 @@ describe("retained usage through the real sync path", () => {
       expect(db.prepare("SELECT provider_id providerId FROM usage_events").all())
         .toEqual([{ providerId: "codex-work" }]);
       state.codexProfileHomes = "personal=/profiles/shared";
-      state.rows = [piRow({ account: "personal" })];
+      state.rows = [piRow({ homeTag: codexHomeTag("/profiles/shared"), account: "personal" })];
       await syncAgain();
       expect(totals(db)).toEqual({ count: 1, tokens: 1500, cost: 1.5 });
       expect(db.prepare("SELECT provider_id providerId FROM usage_events").all())
@@ -2292,7 +2289,7 @@ describe("retained usage through the real sync path", () => {
     setPricingCatalog(catalog(1000), "codex-label-grant-v1");
     const state = {
       rows: [
-        piRow({ homeTag: codexHomeTag("/home/user/.codex"), project: "main" }),
+        piRow({ project: "main" }),
         piRow({ homeTag: codexHomeTag("/profiles/codex"), project: "extra" }),
       ],
       failureCount: 0, codexProfileHomes: "/profiles/codex",
@@ -2359,206 +2356,72 @@ describe("retained usage through the real sync path", () => {
     } finally { db.close(); }
   });
 
-  it("folds adopted unlabeled-era rows into the renamed profile's bucket", async () => {
-    setPricingCatalog(catalog(1000), "codex-upgrade-rename-v1");
-    const tag = codexHomeTag("/profiles/a");
-    const state = {
-      rows: [piRow({ account: "personal", homeTag: tag })],
-      failureCount: 0, codexProfileHomes: "personal=/profiles/a",
-    };
+  it("never merges independent history on matching dates, projects and models", async () => {
+    setPricingCatalog(catalog(1000), "codex-independent");
+    const state = { rows: [piRow()], failureCount: 0, codexProfileHomes: "/empty/codex" };
     const { db, syncAgain } = await bootHarness(state, "codex");
     try {
-      // A bucket written by the pre-tag build under a label that was renamed
-      // before the upgrade ran.
-      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-          cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-          uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-          logged_cost_usd, pricing_status, project)
-        VALUES ('codex-work:host-1:${DAY}:openai:gpt-test:proj', '${DAY}T00:00:00.000Z', '${DAY}',
-          'codex-work', 'Codex (work)', 'gpt-test', 1.5, 0, 1500, 0, 0, 1000, 500, 'openai', 'OpenAI',
-          NULL, 'logged', 'proj')`).run();
-      db.prepare(`INSERT INTO usage_sources (source_id, machine_id, machine_name, provider_id,
-          root_reference, content_sha, last_seen_generation, last_success_at)
-        VALUES ('legacy-codex-src', 'host-1', 'Machine', 'codex', 'ref', 'sha', 'gen-0', 'now')`).run();
-      db.prepare(`INSERT INTO usage_event_sources (event_key, source_id)
-        VALUES ('codex-work:host-1:${DAY}:openai:gpt-test:proj', 'legacy-codex-src')`).run();
-
-      await syncAgain();
-      // The dead label's row folds into the sole tagged sibling for its
-      // bucket rather than surviving next to the renamed profile's rows.
-      expect(db.prepare("SELECT provider_id providerId, project FROM usage_events").all())
-        .toEqual([{ providerId: "codex-personal", project: "proj" }]);
-      expect(totals(db)).toEqual({ count: 1, tokens: 1500, cost: 1.5 });
-    } finally { db.close(); }
-  });
-
-  it("drops an unlabeled-era bucket already split across several tagged homes", async () => {
-    setPricingCatalog(catalog(1000), "codex-unsplittable-v1");
-    const main = codexHomeTag("/home/user/.codex");
-    const extra = codexHomeTag("/profiles/codex");
-    const state = {
-      rows: [
-        piRow({ homeTag: main }),
-        piRow({ homeTag: extra, uncachedInputTokens: 500, outputTokens: 500 }),
-      ],
-      failureCount: 0, codexProfileHomes: "/profiles/codex",
-      homes: [{ homeTag: main, account: "" }, { homeTag: extra, account: "" }],
-    };
-    const { db, syncAgain } = await bootHarness(state, "codex");
-    try {
-      // A combined pre-tag bucket adopted from a pre-attribution source for
-      // the same (machine, day, model, project): both tagged rows already
-      // carry its content, so keeping it would double count.
-      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-          cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-          uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-          logged_cost_usd, pricing_status, project)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', '${DAY}T00:00:00.000Z', '${DAY}',
-          'codex', 'Codex', 'gpt-test', 1.5, 0, 1500, 0, 0, 1000, 500, 'openai', 'OpenAI',
-          NULL, 'logged', 'proj')`).run();
-      db.prepare(`INSERT INTO usage_sources (source_id, machine_id, machine_name, provider_id,
-          root_reference, content_sha, last_seen_generation, last_success_at)
-        VALUES ('legacy-codex-src', 'host-1', 'Machine', 'codex', 'ref', 'sha', 'gen-0', 'now')`).run();
-      db.prepare(`INSERT INTO usage_event_sources (event_key, source_id)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', 'legacy-codex-src')`).run();
-
-      await syncAgain();
-      expect(totals(db)).toEqual({ count: 2, tokens: 2500, cost: 2.5 });
-      expect(db.prepare("SELECT event_key k FROM usage_events WHERE event_key='codex:host-1:" + DAY + ":openai:gpt-test:proj'").all())
-        .toEqual([]);
-    } finally { db.close(); }
-  });
-
-  it("drops a retained stable-source bucket after two homes split its usage", async () => {
-    setPricingCatalog(catalog(1000), "codex-stable-split-v1");
-    const main = codexHomeTag("/home/user/.codex");
-    const extra = codexHomeTag("/profiles/codex");
-    const state = { rows: [
-      piRow({ homeTag: main }),
-      piRow({ homeTag: extra, uncachedInputTokens: 500, outputTokens: 500 }),
-    ], failureCount: 0, codexProfileHomes: "/profiles/codex",
-      homes: [{ homeTag: main, account: "" }, { homeTag: extra, account: "" }] };
-    const { db, syncAgain } = await bootHarness(state, "codex");
-    try {
-      const key = insertRetainedCodexBucket(db, "proj");
-      await syncAgain();
-      expect(totals(db)).toEqual({ count: 2, tokens: 2500, cost: 2.5 });
-      expect(db.prepare("SELECT event_key FROM usage_events WHERE event_key=?").all(key)).toEqual([]);
-    } finally { db.close(); }
-  });
-
-  it("keeps independent retained history when only one tagged sibling exists", async () => {
-    setPricingCatalog(catalog(1000), "codex-single-sibling-v1");
-    const extra = codexHomeTag("/profiles/codex");
-    const state = { rows: [piRow({ homeTag: extra, uncachedInputTokens: 500, outputTokens: 500 })],
-      failureCount: 0, codexProfileHomes: "/profiles/codex",
-      homes: [{ homeTag: codexHomeTag("/home/user/.codex"), account: "" }, { homeTag: extra, account: "" }] };
-    const { db, syncAgain } = await bootHarness(state, "codex");
-    try {
-      insertRetainedCodexBucket(db, "proj");
-      await syncAgain();
-      expect(totals(db)).toEqual({ count: 2, tokens: 2500, cost: 2.5 });
-    } finally { db.close(); }
-  });
-
-  it("reattributes a retained bucket whose project looks like a home tag", async () => {
-    setPricingCatalog(catalog(1000), "codex-hex-project-v1");
-    const project = "deadbeeff00d";
-    const state = { rows: [piRow({ project, homeTag: codexHomeTag("/home/user/.codex") })], failureCount: 0 };
-    const { db, syncAgain } = await bootHarness(state, "codex");
-    try {
-      const key = insertRetainedCodexBucket(db, project);
       await syncAgain();
       expect(totals(db)).toEqual({ count: 1, tokens: 1500, cost: 1.5 });
-      expect(db.prepare("SELECT event_key FROM usage_events WHERE event_key=?").all(key)).toEqual([]);
+      state.rows = ["a", "b"].map(account => piRow({ account, homeTag: codexHomeTag("/profiles/" + account) }));
+      await syncAgain();
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 3, tokens: 4500, cost: 4.5 });
     } finally { db.close(); }
   });
 
-  it("recomputes folded bucket totals from the merged columns", async () => {
-    setPricingCatalog(catalog(1000), "codex-fold-recompute-v1");
-    const main = codexHomeTag("/home/user/.codex");
-    const state = {
-      rows: [piRow({ homeTag: main, uncachedInputTokens: 900, outputTokens: 700 })],
-      failureCount: 0, homes: [{ homeTag: main, account: "" }],
-    };
+  it.each(["work:dev", "work🚀", "deadbeeff00d"])("upgrades an untagged %s profile only on a complete scan", async account => {
+    setPricingCatalog(catalog(1000), "codex-legacy");
+    const tag = codexHomeTag("/home/user/.codex-profiles/" + account);
+    const state = { rows: [piRow({ account }), piRow({ account, project: "gone" })], failureCount: 0,
+      homes: [] as Array<{ homeTag: string; legacyTag?: string; account: string }> };
     const { db, syncAgain } = await bootHarness(state, "codex");
     try {
-      // processed_tokens is deliberately inconsistent with the columns, as a
-      // row written by an older build could be; folding must recompute it
-      // from the merged components rather than taking MAX(processed_tokens).
-      // The merged bucket is also repriced on the folded totals: keeping the
-      // larger input cost (1.8) would understate the merged usage.
-      const sourceId = db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='codex'").get() as { id: string };
-      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-          cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-          uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-          logged_cost_usd, pricing_status, project)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', '${DAY}T00:00:00.000Z', '${DAY}',
-          'codex', 'Codex', 'gpt-test', 1.8, 0, 1800, 0, 0, 1000, 500, 'openai', 'OpenAI',
-          NULL, 'logged', 'proj')`).run();
-      db.prepare(`INSERT INTO usage_event_sources (event_key, source_id)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', ?)`).run(sourceId.id);
-
+      db.prepare("UPDATE usage_sources SET scan_revision=NULL").run();
+      state.homes = [{ homeTag: tag, legacyTag: tag, account: "new" }];
+      state.rows = [piRow({ account: "new", homeTag: tag, uncachedInputTokens: 200 })];
+      state.failureCount = 1;
       await syncAgain();
-      expect(db.prepare("SELECT processed_tokens total, uncached_input_tokens in_, output_tokens out_, cost_usd cost FROM usage_events").get())
-        .toEqual({ total: 1700, in_: 1000, out_: 700, cost: 1.7 });
+      expect(totals(db)).toEqual({ count: 2, tokens: 3000, cost: 3 });
+      state.failureCount = 0;
+      await syncAgain();
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 2, tokens: 2200, cost: 2.2 });
+      expect(db.prepare("SELECT DISTINCT provider_id id FROM usage_events").all()).toEqual([{ id: "codex-new" }]);
+    } finally { db.close(); }
+  });
+
+  it("rolls back profile changes when the new scan cannot be written", async () => {
+    const tag = codexHomeTag("/home/user/.codex-profiles/work");
+    const state = { rows: [piRow({ account: "work" })], failureCount: 0,
+      homes: [] as Array<{ homeTag: string; legacyTag?: string; account: string }> };
+    const { db, syncAgain } = await bootHarness(state, "codex");
+    try {
+      db.exec("CREATE TRIGGER abort_insert BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'full'); END");
+      state.homes = [{ homeTag: tag, legacyTag: tag, account: "new" }];
+      state.rows = [piRow({ account: "new", homeTag: tag })];
+      await syncAgain();
+      expect(db.prepare("SELECT provider_id id FROM usage_events").all()).toEqual([{ id: "codex-work" }]);
+      db.exec("DROP TRIGGER abort_insert");
+      await syncAgain();
+      expect(db.prepare("SELECT provider_id id FROM usage_events").all()).toEqual([{ id: "codex-new" }]);
     } finally { db.close(); }
   });
 
   it("keeps swapped Codex labels on their own history", async () => {
     setPricingCatalog(catalog(1000), "codex-relabel-swap-v1");
     const state = {
-      rows: [piRow({ account: "work", project: "W" }), piRow({ account: "personal", project: "P" })],
+      rows: [piRow({ homeTag: codexHomeTag("/profiles/a"), account: "work", project: "W" }), piRow({ homeTag: codexHomeTag("/profiles/b"), account: "personal", project: "P" })],
       failureCount: 0, codexProfileHomes: "work=/profiles/a; personal=/profiles/b",
     };
     const { db, syncAgain } = await bootHarness(state, "codex");
     try {
       state.codexProfileHomes = "work=/profiles/b; personal=/profiles/a";
-      state.rows = [piRow({ account: "personal", project: "W" }), piRow({ account: "work", project: "P" })];
+      state.rows = [];
       await syncAgain();
       // Home a's history followed it to personal; home b's followed it to work.
       expect(db.prepare("SELECT provider_id providerId, project FROM usage_events ORDER BY provider_id").all())
         .toEqual([{ providerId: "codex-personal", project: "W" }, { providerId: "codex-work", project: "P" }]);
-    } finally { db.close(); }
-  });
-
-  it("adopts retained history from Codex sources written before attribution", async () => {
-    setPricingCatalog(catalog(1000), "codex-legacy-source-v1");
-    const state = { rows: [piRow()], failureCount: 0 };
-    const { db, syncAgain } = await bootHarness(state, "codex");
-    try {
-      // A source written by a build whose source id embedded the profile
-      // config: upgrading used to delete its retained history with the source.
-      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-          cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-          uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-          logged_cost_usd, pricing_status, project)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:legacy-proj', '${DAY}T00:00:00.000Z', '${DAY}',
-          'codex', 'Codex', 'gpt-test', 1.5, 0, 1500, 0, 0, 1000, 500, 'openai', 'OpenAI',
-          NULL, 'logged', 'legacy-proj')`).run();
-      db.prepare(`INSERT INTO usage_sources (source_id, machine_id, machine_name, provider_id,
-          root_reference, content_sha, last_seen_generation, last_success_at)
-        VALUES ('legacy-codex-src', 'host-1', 'Machine', 'codex', 'ref', 'sha', 'gen-0', 'now')`).run();
-      db.prepare(`INSERT INTO usage_event_sources (event_key, source_id)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:legacy-proj', 'legacy-codex-src')`).run();
-      // A retained bucket whose freshly-emitted twin already carries the home
-      // tag folds into it (per-column MAX) once normalized instead of doubling.
-      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model,
-          cost_usd, cache_savings_usd, processed_tokens, cached_input_tokens, cache_write_tokens,
-          uncached_input_tokens, output_tokens, model_provider_id, model_provider_name,
-          logged_cost_usd, pricing_status, project)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', '${DAY}T00:00:00.000Z', '${DAY}',
-          'codex', 'Codex', 'gpt-test', 1.5, 0, 1200, 0, 0, 800, 400, 'openai', 'OpenAI',
-          NULL, 'logged', 'proj')`).run();
-      db.prepare(`INSERT INTO usage_event_sources (event_key, source_id)
-        VALUES ('codex:host-1:${DAY}:openai:gpt-test:proj', 'legacy-codex-src')`).run();
-
-      await syncAgain();
-      expect(db.prepare("SELECT provider_id providerId, project FROM usage_events ORDER BY project").all())
-        .toEqual([{ providerId: "codex", project: "legacy-proj" }, { providerId: "codex", project: "proj" }]);
-      expect(totals(db)).toEqual({ count: 2, tokens: 3000, cost: 3 });
-      expect(db.prepare("SELECT COUNT(*) count FROM usage_sources WHERE provider_id='codex'").get())
-        .toEqual({ count: 1 });
     } finally { db.close(); }
   });
 

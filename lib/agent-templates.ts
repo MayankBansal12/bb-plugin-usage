@@ -1,7 +1,7 @@
 // Built-in agents. Primary agents are tracked out of the box; the rest wait in
 // the "Add agent" catalog so a default install scans as little as possible.
 export const BUILTIN_AGENTS = [
-  { id: "codex", name: "Codex", primary: true, description: "OpenAI's coding agent", source: "~/.codex and ~/.codex-profiles/*" },
+  { id: "codex", name: "Codex", primary: true, description: "OpenAI's coding agent", source: "~/.codex, ~/.codex-profiles/* and configured homes" },
   { id: "claude", name: "Claude Code", primary: true, description: "Anthropic's coding agent", source: "~/.claude/projects" },
   { id: "opencode", name: "OpenCode", primary: true, description: "Usage and OpenCode Go limits", source: "OpenCode's database" },
   { id: "pi", name: "Pi", primary: true, description: "Pi coding agent sessions", source: "~/.pi/agent/sessions" },
