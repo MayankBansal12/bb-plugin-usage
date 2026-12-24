@@ -501,7 +501,7 @@ describe("host JSON usage collector", () => {
     // Mixed separators on Windows match the server's slash-joined paths.
     const result = await scan("codex", `${parent}/${spelling}/sessions`, join(home, "cache"), { accountRoots: [{ root: parent }] });
     expect(result.rows).toMatchObject([{ account: "work", uncachedInputTokens: 100 }]);
-    expect(result.homes).toMatchObject([{ legacyTag: createHash("sha256").update(join(parent, "work")).digest("hex").slice(0, 12) }]);
+    expect(result.homes).toMatchObject([{ legacyTag: createHash("sha256").update(parent + "/work").digest("hex").slice(0, 12) }]);
   });
 
   it.each(["B", "x".repeat(81)])("matches the previous sorted and truncated profile identity for %s", async first => {
@@ -514,7 +514,7 @@ describe("host JSON usage collector", () => {
     await symlink(profile, join(parent, "z"), "dir");
     await symlink(profile, join(parent, first), "dir");
     const result = await scan("codex", join(home, ".codex", "sessions"), join(home, "cache"), { accountRoots: [{ root: parent }] });
-    const legacyTag = createHash("sha256").update(join(parent, first.slice(0, 80))).digest("hex").slice(0, 12);
+    const legacyTag = createHash("sha256").update(parent + "/" + first.slice(0, 80)).digest("hex").slice(0, 12);
     expect(result.homes).toMatchObject([{ legacyTag, account: first.slice(0, 80) }]);
     expect(result.rows).toMatchObject([{ account: first.slice(0, 80), uncachedInputTokens: 100 }]);
   });
