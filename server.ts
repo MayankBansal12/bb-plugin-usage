@@ -582,7 +582,7 @@ export function jsonAgentRoots(home: string, agentId: HostJsonAgentId, settings:
     : agentId === "antigravity" ? [`${home}/.antigravity-acp/usage.jsonl`]
     : agentId === "thaura" ? [`${home}/.thaura/usage.jsonl`]
     : agentId === "prime" ? resolvedPrimeRoots
-    : [`${home}/.pi/agent/sessions`, `${home}/.bb/pi-bridge-sessions`, ...configuredRoots(settings.piSessionRoots, home).filter((root) => {
+    : [`${home}/.pi/agent/sessions`, `${home}/.bb/plugins/provider-pi/bridge-data/sessions`, `${home}/.bb/pi-bridge-sessions`, ...configuredRoots(settings.piSessionRoots, home).filter((root) => {
       const defaultPrimeAgentRoot = `${home}/.prime/agent`;
       return root !== defaultPrimeAgentRoot && !resolvedPrimeRoots.includes(root);
     })];
@@ -644,9 +644,14 @@ async function syncJsonAgent(
       machineId: machine.id,
       machineName: machine.name,
     });
-    // Preserve the original Codex source identity as archive and custom roots
+    // Preserve the original Codex and Pi source identities as bridge and custom roots
     // are added, so reconciliation keeps history whose logs are no longer present.
-    const sourceRoots = agentId === "codex" ? [`${home}/.codex/sessions`] : roots;
+    const piBridgeSessionsRoot = `${home}/.bb/plugins/provider-pi/bridge-data/sessions`;
+    const sourceRoots = agentId === "codex"
+      ? [`${home}/.codex/sessions`]
+      : agentId === "pi"
+        ? roots.filter((root) => root !== piBridgeSessionsRoot)
+        : roots;
     const sourceId = opaqueId(machine.id, agentId, "host-json-scan-v1", ...sourceRoots);
     const complete = scan.failureCount === 0;
     const revision = (db.prepare("SELECT scan_revision revision FROM usage_sources WHERE source_id=?")

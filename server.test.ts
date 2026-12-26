@@ -147,6 +147,7 @@ describe("JSON agent roots", () => {
   it("includes the bb pi provider bridge session directory by default", () => {
     expect(jsonAgentRoots("/home/user", "pi", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.pi/agent/sessions",
+      "/home/user/.bb/plugins/provider-pi/bridge-data/sessions",
       "/home/user/.bb/pi-bridge-sessions",
     ]);
   });
@@ -157,6 +158,7 @@ describe("JSON agent roots", () => {
       primeSessionRoots: "/data/prime/sessions",
     })).toEqual([
       "/home/user/.pi/agent/sessions",
+      "/home/user/.bb/plugins/provider-pi/bridge-data/sessions",
       "/home/user/.bb/pi-bridge-sessions",
       "/data/pi",
     ]);
@@ -2055,13 +2057,13 @@ describe("retained usage through the real sync path", () => {
   // Drives the unmodified plugin factory end-to-end through its public sync()
   // RPC (like the Antigravity regression test above); the mutable `state`
   // object lets each subsequent sync serve a different pi scan.
-  async function bootHarness(state: { rows: Array<Record<string, unknown>>; failureCount: number; codexHomes?: string; codexProfileHomes?: string; homes?: Array<{ homeTag: string; account: string }> }, targetAgent = "pi") {
+  async function bootHarness(state: { rows: Array<Record<string, unknown>>; failureCount: number; codexHomes?: string; codexProfileHomes?: string; piSessionRoots?: string; homes?: Array<{ homeTag: string; account: string }> }, targetAgent = "pi") {
     const db = new Database(":memory:");
     let handlers: { sync: () => unknown; dashboard: () => Promise<{ sync: { running: boolean } }> } | undefined;
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({
         codexHomes: state.codexHomes ?? "", codexProfileHomes: state.codexProfileHomes ?? "",
-        piSessionRoots: "", primeSessionRoots: "",
+        piSessionRoots: state.piSessionRoots ?? "", primeSessionRoots: "",
       }) })) },
       cli: { register: vi.fn() },
       storage: {
@@ -2177,6 +2179,35 @@ describe("retained usage through the real sync path", () => {
       state.rows = [];
       await syncAgain();
       expect(totals(db)).toEqual({ count: 3, tokens: 4500, cost: 4.5 });
+    } finally { db.close(); }
+  });
+
+  it.each([
+    { label: "default roots", piSessionRoots: "", expectedLegacyRoots: ["/home/user/.pi/agent/sessions", "/home/user/.bb/pi-bridge-sessions"] },
+    { label: "custom piSessionRoots", piSessionRoots: "/data/pi", expectedLegacyRoots: ["/home/user/.pi/agent/sessions", "/home/user/.bb/pi-bridge-sessions", "/data/pi"] },
+  ])("preserves the existing Pi source and missing history across the bridge-data root upgrade ($label)", async ({ piSessionRoots, expectedLegacyRoots }) => {
+    setPricingCatalog(catalog(1000), "pi-bridge-v1");
+    const state = { rows: [piRow({ project: "bridge-project" })], failureCount: 0, piSessionRoots };
+    const { db, syncAgain } = await bootHarness(state, "pi");
+    try {
+      const legacySourceId = createHash("sha256")
+        .update(["host-1", "pi", "host-json-scan-v1", ...expectedLegacyRoots].join("\0")).digest("hex");
+      expect(db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='pi'").all())
+        .toEqual([{ id: legacySourceId }]);
+      // Simulate a historical Pi event from a deleted log attached to the pre-upgrade source.
+      const historicalKey = "pi:host-1:2026-08-01:openai:gpt-test:deleted-log:estimate";
+      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model, cost_usd, cache_savings_usd,
+        processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens, model_provider_id,
+        model_provider_name, logged_cost_usd, pricing_status, project)
+        VALUES (?, '2026-08-01T00:00:00Z', '2026-08-01', 'pi', 'Pi', 'gpt-test', 1.5, 0, 1500, 0, 0, 1000, 500, 'openai', 'OpenAI', NULL, 'models-dev-exact', 'deleted-log')`).run(historicalKey);
+      db.prepare("INSERT INTO usage_event_sources (event_key, source_id) VALUES (?, ?)").run(historicalKey, legacySourceId);
+
+      state.rows = [piRow({ project: "bridge-project-2" })];
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 3, tokens: 4500, cost: 4.5 });
+      expect(db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='pi'").all())
+        .toEqual([{ id: legacySourceId }]);
+      expect(db.prepare("SELECT DISTINCT source_id id FROM usage_event_sources").all()).toEqual([{ id: legacySourceId }]);
     } finally { db.close(); }
   });
 
