@@ -847,7 +847,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     try {
       current = await readEntry(v4, prior, "v4:");
     } catch (error) {
-      if (cachedV4 || !dshPaths.has(v3)) throw error;
+      if (!canDecompressZstd || cachedV4 || !dshPaths.has(v3)) throw error;
       failures.push("A DSH v4 log could not be read. Using v3 history.");
       return readEntry(v3, prior);
     }
@@ -857,9 +857,11 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     // legitimate final sample can reduce the token total. Re-read v3
     // once on upgrade if its old cache lacks the sample count.
     let baseline = prior;
-    if (baseline?.dshSamples === undefined && dshPaths.has(v3)) {
+    if (!cachedV4 && dshPaths.has(v3)) {
       try {
-        baseline = await readEntry(v3) ?? baseline;
+        // v3 may have grown since the last scan before migration.
+        const cachedV3 = prior?.dshSamples === undefined ? undefined : prior;
+        baseline = await readEntry(v3, cachedV3) ?? baseline;
       } catch (error) {
         if (!current) throw error;
         // An unreadable predecessor must not hide a usable successor.

@@ -1232,6 +1232,35 @@ describe("host JSON usage collector", () => {
       expect(await scan("dsh", root, cachePath)).toMatchObject({ failureCount: 1, rows: first.rows });
     });
 
+    it("compares a short v4 with the final v3 history even if v3 grew after the last scan", async () => {
+      const root = await temporaryDirectory();
+      const cachePath = join(root, "cache.json");
+      const old = join(root, "session.v3.jsonl.zstd");
+      const { v3, v4 } = migratedSession();
+      await writeFile(old, v3);
+      expect((await scan("dsh", root, cachePath)).rows[0].uncachedInputTokens).toBe(100);
+
+      await appendFile(old, frame([message(4, usage(50, 10), 3), message(5, usage(50, 10), 4)]));
+      await writeFile(join(root, "session.v4.jsonl.zstd"), v4);
+      expect(await scan("dsh", root, cachePath)).toMatchObject({
+        failureCount: 1, rows: [{ uncachedInputTokens: 200, outputTokens: 40 }],
+      });
+    });
+
+    it("reports missing Zstandard support when neither DSH generation can be decoded", async () => {
+      const root = await temporaryDirectory();
+      const { v3, v4 } = migratedSession();
+      await writeFile(join(root, "session.v3.jsonl.zstd"), v3);
+      await writeFile(join(root, "session.v4.jsonl.zstd"), v4);
+      const script = compressedHostJsonCollectorScript({
+        agentId: "dsh", roots: [root], cachePath: join(root, "cache.json"), sinceDay: "2026-08-01",
+      });
+      const { stdout } = await execFileAsync(process.execPath, ["-e", `delete require("node:zlib").zstdDecompressSync; ${script}`]);
+      expect(extractHostJsonScan(stdout)).toMatchObject({
+        failureCount: 1, rows: [], error: "A Zstandard usage log needs Node.js 22.15+ on this host.",
+      });
+    });
+
     it("allows a v4 final sample to lower the provisional usage of the same attempt", async () => {
       const root = await temporaryDirectory();
       const cachePath = join(root, "cache.json");
