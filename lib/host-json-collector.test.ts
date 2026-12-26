@@ -1159,6 +1159,91 @@ describe("host JSON usage collector", () => {
       },
     });
 
+    function migratedSession() {
+      const original = [context, message(2, usage(60, 12)), message(3, usage(40, 8), 2)];
+      return {
+        v3: frame([header(), ...original]),
+        v4: Buffer.concat([
+          frame([{ ...header(), version: 4 }]),
+          frame(original),
+          frame([message(4, usage(50, 10), 3)]),
+        ]),
+      };
+    }
+
+    it.each(["corrupt", "empty", "torn", "header only", "short"])(
+      "keeps v3 usage when v4 is %s and switches after repair", async (damage) => {
+        const root = await temporaryDirectory();
+        const cachePath = join(root, "cache.json");
+        const { v3, v4 } = migratedSession();
+        const current = join(root, "session.v4.jsonl.zstd");
+        await writeFile(join(root, "session.v3.jsonl.zstd"), v3);
+        const prefix = frame([{ ...header(), version: 4 }, context]);
+        const broken = damage === "corrupt" ? "not zstd" : damage === "empty" ? ""
+          : damage === "torn" ? v4.subarray(0, 7) : damage === "header only" ? prefix
+          : Buffer.concat([prefix, frame([message(2, usage(60, 12))])]);
+        await writeFile(current, broken);
+        for (let i = 0; i < 2; i++) {
+          expect(await scan("dsh", root, cachePath)).toMatchObject({
+            failureCount: 1, rows: [{ uncachedInputTokens: 100, outputTokens: 20 }],
+          });
+        }
+        await writeFile(current, v4);
+        expect(await scan("dsh", root, cachePath)).toMatchObject({
+          failureCount: 0, rows: [{ uncachedInputTokens: 150, outputTokens: 30 }],
+        });
+      },
+    );
+
+    it.each([3, 4])("does not replay cached v%i usage when that file disappears during a partial scan", async (version) => {
+      const root = await temporaryDirectory();
+      const cachePath = join(root, "cache.json");
+      const { v3, v4 } = migratedSession();
+      const old = join(root, "session.v3.jsonl.zstd");
+      const current = join(root, "session.v4.jsonl.zstd");
+      await writeFile(old, v3);
+      if (version === 4) await writeFile(current, v4);
+      const first = await scan("dsh", root, cachePath);
+      expect(first.rows[0].uncachedInputTokens).toBe(version === 3 ? 100 : 150);
+
+      await rm(version === 3 ? old : current);
+      if (version === 3) await writeFile(current, v4);
+      const invalidRoot = join(root, "not-a-directory");
+      await writeFile(invalidRoot, "");
+      const partial = await scan("dsh", [root, invalidRoot], cachePath);
+      expect(partial.failureCount).toBe(1);
+      expect(partial.rows).toMatchObject([{ uncachedInputTokens: 150, outputTokens: 30 }]);
+      expect(Object.keys(JSON.parse(await readFile(cachePath, "utf8")).files)).toHaveLength(1);
+
+      if (version === 4) await writeFile(current, v4);
+      expect(await scan("dsh", root, cachePath)).toMatchObject({ failureCount: 0, rows: partial.rows });
+    });
+
+    it("recovers a cached v4 when a later read fails, even with a readable v3", async () => {
+      const root = await temporaryDirectory();
+      const cachePath = join(root, "cache.json");
+      const { v3, v4 } = migratedSession();
+      const current = join(root, "session.v4.jsonl.zstd");
+      await writeFile(current, v4);
+      const first = await scan("dsh", root, cachePath);
+      expect(first.rows).toMatchObject([{ uncachedInputTokens: 150, outputTokens: 30 }]);
+      await writeFile(join(root, "session.v3.jsonl.zstd"), v3);
+      await writeFile(current, "bad frame");
+      expect(await scan("dsh", root, cachePath)).toMatchObject({ failureCount: 1, rows: first.rows });
+    });
+
+    it("allows a v4 final sample to lower the provisional usage of the same attempt", async () => {
+      const root = await temporaryDirectory();
+      const cachePath = join(root, "cache.json");
+      const current = join(root, "session.v4.jsonl.zstd");
+      await writeFile(current, frame([{ ...header(), version: 4 }, context, attempt(2, usage(100, 20))]));
+      expect((await scan("dsh", root, cachePath)).rows[0].uncachedInputTokens).toBe(100);
+      await appendFile(current, frame([message(3, usage(60, 10))]));
+      expect(await scan("dsh", root, cachePath)).toMatchObject({
+        failureCount: 0, rows: [{ uncachedInputTokens: 60, outputTokens: 10 }],
+      });
+    });
+
     it.each([false, true])("replaces an attempt's earlier samples with final usage (zero: %s)", async (zero) => {
       const root = await temporaryDirectory();
       const cachePath = join(root, "cache.json");

@@ -125,7 +125,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     : [];
 
   type CachedUsageRow = HostUsageAggregate & { eventKey?: string; eventIdentity?: string };
-  type CacheEntry = { signature: string; rows: CachedUsageRow[] };
+  type CacheEntry = { signature: string; rows: CachedUsageRow[]; dshSamples?: number };
   type Cache = { version: number; agentId: HostJsonAgentId; files: Record<string, CacheEntry> };
   const failures: string[] = [];
   let cacheWarning: string | undefined;
@@ -204,6 +204,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   function validCacheEntry(value: unknown): value is CacheEntry {
     const entry = object(value);
     return Boolean(entry && typeof entry.signature === "string"
+      && (entry.dshSamples === undefined || Number.isSafeInteger(entry.dshSamples) && Number(entry.dshSamples) >= 0)
       && Array.isArray(entry.rows) && entry.rows.every(validRow));
   }
 
@@ -258,10 +259,13 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     if (raw.loggedCostUsd !== null) prior.loggedCostUsd = Math.max(prior.loggedCostUsd ?? 0, raw.loggedCostUsd);
   }
 
+  const v3Name = "session.v3.jsonl.zstd";
+  const v4Name = "session.v4.jsonl.zstd";
+
   function matches(filePath: string) {
     const name = path.basename(filePath);
     if (input.agentId === "codex") return name.startsWith("rollout-") && name.endsWith(".jsonl");
-    if (input.agentId === "dsh") return name === "session.v3.jsonl.zstd" || name === "session.v4.jsonl.zstd";
+    if (input.agentId === "dsh") return name === v3Name || name === v4Name;
     if (input.agentId === "copilot") return name === "events.jsonl";
     if (input.agentId === "fx" || input.agentId === "antigravity" || input.agentId === "thaura") return name === "usage.jsonl";
     if (input.agentId === "grok") return name === "unified.jsonl";
@@ -372,7 +376,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     return usage;
   }
 
-  async function parseFile(filePath: string): Promise<CachedUsageRow[]> {
+  async function parseFile(filePath: string, entry: CacheEntry): Promise<CachedUsageRow[]> {
     const rows = new Map<string, HostUsageAggregate>();
     const events = new Map<string, CachedUsageRow>();
     const fileAccount = accountByPath.get(filePath);
@@ -403,6 +407,8 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     // parent's, not this session's usage. The marker is sequenced after the
     // inherited prefix, so settlements are buffered and applied once the
     // boundary is known.
+    let dshVersion: unknown;
+    let dshSamples = 0;
     let dshSeeded = false;
     let dshEndSeedSeq = -1;
     type DshSettlement = { seq: number; turn: number; step: number; row: HostUsageAggregate };
@@ -625,6 +631,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
 
       if (input.agentId === "dsh") {
         if (value.type === "session") {
+          dshVersion = value.version;
           dshSeeded = value.isSeeded === true;
           if (typeof value.cwd === "string") sessionProject = projectName(value.cwd);
           continue;
@@ -651,6 +658,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
         }
         if (value.type !== "assistant/message" && value.type !== "assistant/attempt") continue;
         const usage = object(data?.usage) ?? lastStreamUsage(data?.stream);
+        if (usage) dshSamples++;
         const usageDay = day(value.time);
         if (!usage || !usageDay) continue;
         const inputTokens = count(usage.inputTokens);
@@ -681,6 +689,10 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
         }
         continue;
       }
+    }
+    if (input.agentId === "dsh") {
+      if (path.basename(filePath) === v4Name && dshVersion !== 4) throw new Error("Missing DSH v4 session header.");
+      entry.dshSamples = dshSamples;
     }
     // Without the cut, recovered fork history cannot be attributed safely.
     // Throw so the caller preserves any prior valid cache instead.
@@ -806,15 +818,68 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   let changedFileCount = 0;
   let reusedFileCount = 0;
 
-  for (const filePath of uniquePaths) {
-    const sourceId = crypto.createHash("sha256").update(filePath).digest("hex");
-    // DSH preserves the immutable v3 predecessor when publishing v4.
-    // Select the successor before merging cached rows to avoid replaying history twice.
-    if (input.agentId === "dsh" && path.basename(filePath) === "session.v3.jsonl.zstd"
-      && fs.existsSync(path.join(path.dirname(filePath), "session.v4.jsonl.zstd"))) {
-      delete cache.files[sourceId];
-      continue;
+  // A v4 migration copies the v3 history. Keep the original v3 cache key
+  // for the whole session, even when only v4 remains. Partial discovery
+  // can then recover at most one snapshot in either migration direction.
+  const dshPaths = new Set(input.agentId === "dsh" ? uniquePaths : []);
+
+  async function readEntry(filePath: string, prior?: CacheEntry, prefix = "") {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.mtimeMs < cutoffMs) return;
+    const fileIdentity = `${stat.dev}:${stat.ino}`;
+    if (seenFiles.has(fileIdentity)) return;
+    seenFiles.add(fileIdentity);
+    const signature = `${prefix}${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+    if (prior?.signature === signature) return prior;
+    const entry: CacheEntry = { signature, rows: [] };
+    entry.rows = await parseFile(filePath, entry);
+    return entry;
+  }
+
+  async function readDshSession(v3: string, v4: string, prior: CacheEntry | undefined) {
+    const cachedV4 = prior?.signature.startsWith("v4:") ? prior : undefined;
+    if (!dshPaths.has(v4)) {
+      if (discoveryFailed && cachedV4) return cachedV4;
+      return readEntry(v3, prior);
     }
+
+    let current: CacheEntry | undefined;
+    try {
+      current = await readEntry(v4, prior, "v4:");
+    } catch (error) {
+      if (cachedV4 || !dshPaths.has(v3)) throw error;
+      failures.push("A DSH v4 log could not be read. Using v3 history.");
+      return readEntry(v3, prior);
+    }
+    if (current && current === cachedV4) return current;
+    // A torn migration can decode successfully with only a prefix of
+    // the history. Count usage samples before attempt replacement: a
+    // legitimate final sample can reduce the token total. Re-read v3
+    // once on upgrade if its old cache lacks the sample count.
+    let baseline = prior;
+    if (baseline?.dshSamples === undefined && dshPaths.has(v3)) {
+      try {
+        baseline = await readEntry(v3) ?? baseline;
+      } catch (error) {
+        if (!current) throw error;
+        // An unreadable predecessor must not hide a usable successor.
+      }
+    }
+    if (!current) return baseline;
+    if (baseline && (current.dshSamples ?? 0) < (baseline.dshSamples ?? baseline.rows.length)) {
+      failures.push("A DSH v4 log has incomplete usage. Keeping prior history.");
+      return baseline;
+    }
+    return current;
+  }
+
+  for (const filePath of uniquePaths) {
+    const sourcePath = input.agentId === "dsh" ? path.join(path.dirname(filePath), v3Name) : filePath;
+    const v4Path = input.agentId === "dsh" ? path.join(path.dirname(filePath), v4Name) : undefined;
+    if (v4Path && path.basename(filePath) === v3Name && dshPaths.has(v4Path)) continue;
+    // Discard separate v4 keys from pre-release scans before cache recovery.
+    if (v4Path && discoveryFailed) delete cache.files[crypto.createHash("sha256").update(v4Path).digest("hex")];
+    const sourceId = crypto.createHash("sha256").update(sourcePath).digest("hex");
     const prior = cache.files[sourceId];
     // Attribution lives outside the file-derived signature, so rows reused
     // from cache take the current account mapping when a configured label
@@ -833,25 +898,16 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       });
     };
     try {
-      const stat = await fs.promises.stat(filePath);
-      if (stat.mtimeMs < cutoffMs) continue;
-      const fileIdentity = `${stat.dev}:${stat.ino}`;
-      if (seenFiles.has(fileIdentity)) continue;
-      seenFiles.add(fileIdentity);
+      const entry = v4Path ? await readDshSession(sourcePath, v4Path, prior) : await readEntry(filePath, prior);
+      if (!entry) continue;
       fileCount += 1;
-      const signature = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
-      if (prior?.signature === signature && Array.isArray(prior.rows) && prior.rows.every(validRow)) {
-        const rows = reattribute(prior.rows);
-        nextFiles[sourceId] = { signature, rows };
-        for (const row of rows) row.eventKey ? mergeEvent(allEvents, row) : add(allRows, row);
-        reusedFileCount += 1;
-        continue;
-      }
-      const rows = await parseFile(filePath);
-      nextFiles[sourceId] = { signature, rows };
+      if (entry === prior) reusedFileCount += 1;
+      else changedFileCount += 1;
+      const rows = entry === prior ? reattribute(entry.rows) : entry.rows;
+      nextFiles[sourceId] = { ...entry, rows };
       for (const row of rows) row.eventKey ? mergeEvent(allEvents, row) : add(allRows, row);
-      changedFileCount += 1;
     } catch {
+      fileCount += 1;
       // Absolute host paths and raw errors must not cross the host boundary;
       // this string is persisted in sync state and shown in the dashboard.
       failures.push(!canDecompressZstd && filePath.endsWith(".zstd")
@@ -859,7 +915,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
         : "A usage log could not be read.");
       if (prior && Array.isArray(prior.rows) && prior.rows.every(validRow)) {
         const rows = reattribute(prior.rows);
-        nextFiles[sourceId] = { signature: prior.signature, rows };
+        nextFiles[sourceId] = { ...prior, rows };
         for (const row of rows) row.eventKey ? mergeEvent(allEvents, row) : add(allRows, row);
       }
     }
