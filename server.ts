@@ -1090,12 +1090,16 @@ export function loadStoredOpenCodeGoLimits(
 // of it. This query only bounds retention -- it fetches one extra day of slack
 // and the dashboard applies the exact range in the viewer's timezone.
 export function dashboardRecordsSql() {
+  const modelName = "lower(trim(model))";
+  const routedModel = `CASE WHEN ${modelName} LIKE 'openai/%' THEN substr(${modelName}, 8) ELSE ${modelName} END`;
+  const modelId = `CASE WHEN model_provider_id='openai' AND (${routedModel}) GLOB 'codex/gpt-*'
+    AND instr(substr((${routedModel}), 7), '/')=0 THEN substr((${routedModel}), 7) ELSE model END`;
   return `WITH canonical AS (
       SELECT e.*, MIN(s.machine_id) machine_id FROM usage_events e
       JOIN usage_event_sources es ON es.event_key=e.event_key JOIN usage_sources s ON s.source_id=es.source_id
       GROUP BY e.event_key
     ) SELECT day, provider_id agentId, provider_name agentName,
-    model_provider_id modelProviderId, model_provider_name modelProviderName, machine_id machineId, model, project,
+    model_provider_id modelProviderId, model_provider_name modelProviderName, machine_id machineId, ${modelId} model, project,
     SUM(cost_usd) costUsd,
     SUM(CASE WHEN pricing_status='unknown' THEN processed_tokens ELSE 0 END) unknownPricedTokens,
     CASE WHEN COUNT(logged_cost_usd)=0 THEN NULL ELSE SUM(logged_cost_usd) END loggedCostUsd,
@@ -1110,7 +1114,7 @@ export function dashboardRecordsSql() {
     SUM(uncached_input_tokens) uncachedInputTokens, SUM(output_tokens) outputTokens
     FROM canonical WHERE day >= date('now', 'localtime', '-${DASHBOARD_HISTORY_DAYS} days')
     AND NOT (provider_id='claude' AND model='<synthetic>' AND processed_tokens=0)
-    GROUP BY day, provider_id, model_provider_id, machine_id, model, project ORDER BY day`;
+    GROUP BY day, provider_id, model_provider_id, machine_id, ${modelId}, project ORDER BY day`;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal) {

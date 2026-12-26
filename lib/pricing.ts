@@ -219,6 +219,9 @@ export function resolvePricing(rawProviderId: string, model: string): PricingRes
 
 function lookupPricing(rawProviderId: string, model: string): PricingResult {
   const modelProviderId = normalizeProviderId(rawProviderId);
+  if (modelProviderId === "openai") {
+    model = model.trim().replace(/^(?:openai\/)?codex\/(gpt-[^/]+)$/i, (_match, id: string) => id.toLowerCase());
+  }
   const providers = activeProviders();
   const provider = Object.hasOwn(providers, modelProviderId) ? providers[modelProviderId] : undefined;
   if (provider) {
