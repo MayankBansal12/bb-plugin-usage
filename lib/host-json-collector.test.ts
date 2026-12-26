@@ -1278,3 +1278,109 @@ it.each(["pi", "prime"] as const)("keeps mixed %s cost buckets across scans", as
     expect(result.reusedFileCount).toBe(i);
   }
 });
+
+it("collects provider-pi bridge sessions without double-counting adopted legacy copies", async () => {
+  const directory = await temporaryDirectory();
+  const legacyDir = join(directory, ".bb", "pi-bridge-sessions");
+  const bridgeDir = join(directory, ".bb", "plugins", "provider-pi", "bridge-data", "sessions");
+  const cachePath = join(directory, "cache.json");
+  await mkdir(legacyDir, { recursive: true });
+  await mkdir(bridgeDir, { recursive: true });
+
+  const msg = (id: string, timestamp: string, input: number, output: number, cost: number) => JSON.stringify({
+    type: "message", id, timestamp, message: {
+      role: "assistant", provider: "anthropic", model: "claude-opus-5-5",
+      usage: { input, output, cacheRead: 0, cacheWrite: 0, cost: { total: cost } },
+    },
+  });
+  const header = JSON.stringify({ type: "session", version: 3, id: "sess-1", timestamp: "2026-12-06T00:00:00Z", cwd: "/work/app" });
+
+  // Unadopted legacy session remains only in pi-bridge-sessions.
+  await writeFile(join(legacyDir, "pi_legacy-only.jsonl"), [
+    header,
+    msg("m1", "2026-12-06T10:00:00Z", 100, 20, 0.1),
+  ].join("\n"));
+
+  // Legacy session that will later be adopted into provider-pi/bridge-data/sessions.
+  const adoptedLegacyPath = join(legacyDir, "pi_adopted.jsonl");
+  const adoptedInitial = [
+    header,
+    msg("m2", "2026-12-07T01:00:00Z", 200, 30, 0.2),
+  ].join("\n");
+  await writeFile(adoptedLegacyPath, adoptedInitial);
+
+  // First scan before adoption caches both legacy files.
+  const beforeAdoption = await scan("pi", [bridgeDir, legacyDir], cachePath);
+  expect(beforeAdoption).toMatchObject({ fileCount: 2, failureCount: 0 });
+  expect(beforeAdoption.rows.reduce((sum, row) => sum + row.uncachedInputTokens, 0)).toBe(300);
+
+  // Simulate provider-pi adoptLegacySessionFile copying the legacy file and appending new turns,
+  // plus a brand-new post-migration session.
+  await writeFile(join(bridgeDir, "pi_adopted.jsonl"), [
+    adoptedInitial,
+    msg("m3", "2026-12-07T02:00:00Z", 400, 50, 0.4),
+  ].join("\n"));
+  await writeFile(join(bridgeDir, "pi_new.jsonl"), [
+    header,
+    msg("m4", "2026-12-10T10:00:00Z", 500, 60, 0.5),
+  ].join("\n"));
+
+  const afterAdoption = await scan("pi", [bridgeDir, legacyDir], cachePath);
+  expect(afterAdoption).toMatchObject({ fileCount: 3, failureCount: 0 });
+  // legacy-only (100) + adopted bridge copy (200 + 400) + new (500) = 1200, NOT 1400.
+  expect(afterAdoption.rows.reduce((sum, row) => sum + row.uncachedInputTokens, 0)).toBe(1200);
+  expect(afterAdoption.rows.reduce((sum, row) => sum + row.outputTokens, 0)).toBe(160);
+
+  // Legacy adopted copy must be evicted from the cache so subsequent scans keep the same totals.
+  const cache = JSON.parse(await readFile(cachePath, "utf8"));
+  expect(cache.files[createHash("sha256").update(adoptedLegacyPath).digest("hex")]).toBeUndefined();
+  const cachedRescan = await scan("pi", [bridgeDir, legacyDir], cachePath);
+  expect(cachedRescan).toMatchObject({ fileCount: 3, reusedFileCount: 3, changedFileCount: 0, failureCount: 0 });
+  expect(cachedRescan.rows).toEqual(afterAdoption.rows);
+});
+
+it("does not resurrect a cached legacy Pi copy when pi-bridge-sessions fails discovery after adoption", async () => {
+  const directory = await temporaryDirectory();
+  const legacyDir = join(directory, ".bb", "pi-bridge-sessions");
+  const bridgeDir = join(directory, ".bb", "plugins", "provider-pi", "bridge-data", "sessions");
+  const cachePath = join(directory, "cache.json");
+  await mkdir(legacyDir, { recursive: true });
+  await mkdir(bridgeDir, { recursive: true });
+
+  const msg = (id: string, timestamp: string, input: number, output: number, cost: number) => JSON.stringify({
+    type: "message", id, timestamp, message: {
+      role: "assistant", provider: "anthropic", model: "claude-opus-5-5",
+      usage: { input, output, cacheRead: 0, cacheWrite: 0, cost: { total: cost } },
+    },
+  });
+  const header = JSON.stringify({ type: "session", version: 3, id: "sess-fail", timestamp: "2026-12-06T00:00:00Z", cwd: "/work/app" });
+
+  await writeFile(join(legacyDir, "pi_legacy-only.jsonl"), [
+    header,
+    msg("m1", "2026-12-06T10:00:00Z", 100, 10, 0.1),
+  ].join("\n"));
+  const adoptedInitial = [
+    header,
+    msg("m2", "2026-12-07T01:00:00Z", 200, 20, 0.2),
+  ].join("\n");
+  await writeFile(join(legacyDir, "pi_adopted.jsonl"), adoptedInitial);
+
+  // Prime cache with both legacy sessions before adoption.
+  const initial = await scan("pi", [bridgeDir, legacyDir], cachePath);
+  expect(initial).toMatchObject({ fileCount: 2, failureCount: 0 });
+  expect(initial.rows.reduce((sum, row) => sum + row.uncachedInputTokens, 0)).toBe(300);
+
+  // Adopt pi_adopted.jsonl into bridge-data/sessions and break discovery of legacyDir.
+  await writeFile(join(bridgeDir, "pi_adopted.jsonl"), [
+    adoptedInitial,
+    msg("m3", "2026-12-07T02:00:00Z", 50, 5, 0.05),
+  ].join("\n"));
+  await rm(legacyDir, { recursive: true, force: true });
+  await symlink(legacyDir, legacyDir);
+
+  const partial = await scan("pi", [bridgeDir, legacyDir], cachePath);
+  expect(partial).toMatchObject({ fileCount: 1, failureCount: 1 });
+  // legacy-only (100) rescued from cache + adopted bridge copy (200 + 50) = 350, NOT 550.
+  expect(partial.rows.reduce((sum, row) => sum + row.uncachedInputTokens, 0)).toBe(350);
+  expect(partial.rows.reduce((sum, row) => sum + row.outputTokens, 0)).toBe(35);
+});

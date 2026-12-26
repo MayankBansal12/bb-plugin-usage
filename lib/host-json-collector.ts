@@ -809,8 +809,50 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   let changedFileCount = 0;
   let reusedFileCount = 0;
 
+  const adoptedPiBridgeFiles = input.agentId === "pi"
+    ? new Set(uniquePaths.filter((filePath) => {
+      const sessionsDir = path.dirname(filePath);
+      const bridgeDataDir = path.dirname(sessionsDir);
+      const providerDir = path.dirname(bridgeDataDir);
+      return path.basename(sessionsDir) === "sessions"
+        && path.basename(bridgeDataDir) === "bridge-data"
+        && path.basename(providerDir) === "provider-pi";
+    }).map((filePath) => path.basename(filePath)))
+    : null;
+  if (adoptedPiBridgeFiles && adoptedPiBridgeFiles.size > 0) {
+    // Evict cached legacy copies up front so a failed read of pi-bridge-sessions
+    // (discoveryFailed) cannot rescue an adopted session and count it twice.
+    const legacyRoots = new Set(input.roots.filter((root) => path.basename(root) === "pi-bridge-sessions"));
+    for (const filePath of uniquePaths) {
+      const sessionsDir = path.dirname(filePath);
+      const bridgeDataDir = path.dirname(sessionsDir);
+      const providerDir = path.dirname(bridgeDataDir);
+      if (path.basename(sessionsDir) === "sessions"
+        && path.basename(bridgeDataDir) === "bridge-data"
+        && path.basename(providerDir) === "provider-pi") {
+        const pluginsDir = path.dirname(providerDir);
+        if (path.basename(pluginsDir) === "plugins") {
+          legacyRoots.add(path.join(path.dirname(pluginsDir), "pi-bridge-sessions"));
+        }
+      }
+    }
+    for (const legacyRoot of legacyRoots) {
+      for (const fileName of adoptedPiBridgeFiles) {
+        delete cache.files[crypto.createHash("sha256").update(path.join(legacyRoot, fileName)).digest("hex")];
+      }
+    }
+  }
+
   for (const filePath of uniquePaths) {
     const sourceId = crypto.createHash("sha256").update(filePath).digest("hex");
+    // BB's provider-pi copies resumed legacy sessions from ~/.bb/pi-bridge-sessions
+    // into plugins/provider-pi/bridge-data/sessions without removing the legacy file.
+    // Skip the legacy copy once the adopted session is present so history is counted once.
+    if (adoptedPiBridgeFiles && path.basename(path.dirname(filePath)) === "pi-bridge-sessions"
+      && adoptedPiBridgeFiles.has(path.basename(filePath))) {
+      delete cache.files[sourceId];
+      continue;
+    }
     const prior = cache.files[sourceId];
     // Attribution lives outside the file-derived signature, so rows reused
     // from cache take the current account mapping when a configured label
