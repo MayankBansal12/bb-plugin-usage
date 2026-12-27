@@ -152,6 +152,21 @@ test("production Pi scan uses the active enrolled machine's bridge and counts ad
   assert.equal(usage.fileCount, 2);
   assert.equal(usage.rows[0].uncachedInputTokens, 260);
   assert.ok(!readFileSync(join(home, "pi.json"), "utf8").includes(home));
+
+  // Two daemons can share HOME and therefore the same Pi cache. A partial
+  // scan on the second daemon must never recover the first daemon's files.
+  const standard = join(home, ".pi", "agent", "sessions");
+  mkdirSync(dirname(standard), { recursive: true });
+  symlinkSync(standard, standard);
+  const otherDataDir = join(home, ".bb-machines", "other", "plugins", "usage", "host-data");
+  const second = await host.handlers.run({ command }, {
+    experimental_paths: { dataDir: otherDataDir, tempDir: home }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(second.exitCode, 0);
+  const partial = scan(second.output);
+  assert.equal(partial.failureCount, 1);
+  // The shared legacy file (200) plus the second machine's own file (500).
+  assert.equal(partial.rows[0].uncachedInputTokens, 700);
 });
 
 test("production JSON commands accept absent roots for every JSON agent", (t) => {

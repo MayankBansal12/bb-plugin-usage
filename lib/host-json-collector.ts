@@ -720,22 +720,6 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       : [...rows.values()];
   }
 
-  let cache: Cache = { version: cacheVersion, agentId: input.agentId, files: {} };
-  try {
-    const parsed = object(JSON.parse(await fs.promises.readFile(input.cachePath, "utf8")));
-    const parsedFiles = object(parsed?.files);
-    if (parsed?.version === cacheVersion && parsed.agentId === input.agentId && parsedFiles) {
-      const files: Record<string, CacheEntry> = {};
-      for (const [sourceId, entry] of Object.entries(parsedFiles)) {
-        if (validCacheEntry(entry)) files[sourceId] = entry;
-      }
-      cache = { version: cacheVersion, agentId: input.agentId, files };
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") cacheProblem("The prior metadata cache could not be read.");
-  }
-
-  const discovered: string[] = [];
   const roots = new Set(input.agentId === "pi" ? input.roots.map(root => path.normalize(root)) : input.roots);
   const piBridgeDirs = new Set<string>();
   if (input.agentId === "pi") {
@@ -749,6 +733,29 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       for (const dir of piBridgeDirs) roots.add(dir);
     }
   }
+  // One HOME can serve multiple enrolled daemons. Known file paths can
+  // reuse v5 entries, but anonymous cache recovery needs the same scan roots.
+  const piScope = input.agentId === "pi"
+    ? crypto.createHash("sha256").update(JSON.stringify([...roots].sort())).digest("hex")
+    : undefined;
+  let recoverMissing = true;
+  let cache: Cache = { version: cacheVersion, agentId: input.agentId, files: {} };
+  try {
+    const parsed = object(JSON.parse(await fs.promises.readFile(input.cachePath, "utf8")));
+    const parsedFiles = object(parsed?.files);
+    if (parsed?.version === cacheVersion && parsed.agentId === input.agentId && parsedFiles) {
+      const files: Record<string, CacheEntry> = {};
+      for (const [sourceId, entry] of Object.entries(parsedFiles)) {
+        if (validCacheEntry(entry)) files[sourceId] = entry;
+      }
+      recoverMissing = piScope === undefined || parsed.piScope === piScope;
+      cache = { version: cacheVersion, agentId: input.agentId, files };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") cacheProblem("The prior metadata cache could not be read.");
+  }
+
+  const discovered: string[] = [];
   for (const root of roots) await walk(root, discovered);
   const uniquePaths = [...new Set(discovered)].sort();
   if (input.agentId === "codex") {
@@ -901,7 +908,15 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       const prior = cache.files[id];
       // Never let the general recovery pass add another copy of this thread.
       delete cache.files[id];
-      if (selected?.entry.rows.length) continue;
+      if (selected?.entry.rows.length) {
+        // A configured alias can point at the skipped copy. Reserve its
+        // inode so the ordinary scan cannot count the same file again.
+        if (piFiles.has(file)) {
+          const stat = await fs.promises.stat(file).catch(() => undefined);
+          if (stat) seenFiles.add(`${stat.dev}:${stat.ino}`);
+        }
+        continue;
+      }
       let entry: CacheEntry | undefined;
       if (piFiles.has(file)) {
         try {
@@ -972,7 +987,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     }
   }
 
-  if (discoveryFailed) {
+  if (discoveryFailed && recoverMissing) {
     for (const [sourceId, prior] of Object.entries(cache.files)) {
       if (nextFiles[sourceId] || !Array.isArray(prior.rows) || !prior.rows.every(validRow)) continue;
       nextFiles[sourceId] = prior;
@@ -989,6 +1004,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     await fs.promises.writeFile(temporaryPath, JSON.stringify({
       version: cacheVersion,
       agentId: input.agentId,
+      piScope,
       files: nextFiles,
     }), { encoding: "utf8", mode: 0o600 });
     await fs.promises.rename(temporaryPath, input.cachePath);

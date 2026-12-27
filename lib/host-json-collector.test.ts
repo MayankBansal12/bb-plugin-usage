@@ -1555,6 +1555,14 @@ it("counts adopted Pi usage once if bridge discovery fails", async () => {
   await rename(bridge + ".bak", bridge);
   expect(await scan("pi", [legacy, bridge], cache)).toMatchObject({ failureCount: 0, rows: first.rows });
 
+  // An extra root can also be a second path to the suppressed legacy file.
+  const alias = join(dir, "extra-pi");
+  await symlink(legacy, alias, "dir");
+  for (const target of [cache, join(dir, "cold.json")]) {
+    const aliased = await scan("pi", [alias, legacy, bridge], target);
+    expect(aliased).toMatchObject({ fileCount: 1, failureCount: 0, rows: first.rows });
+  }
+
   // A custom Pi session with the same basename is independent of the bridge.
   const custom = join(dir, "custom", "pi-bridge-sessions");
   await mkdir(custom, { recursive: true });
