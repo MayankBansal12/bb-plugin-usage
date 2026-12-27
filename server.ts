@@ -568,12 +568,24 @@ function reconcileMachines(db: Database, machineIds: string[]) {
   })();
 }
 
+// Keep the pre-bridge root order for source identity, including a bridge
+// directory that the user already added explicitly in Pi settings.
+function piSourceRoots(home: string, settings: CollectorSettings) {
+  const resolvedPrimeRoots = primeRoots(home, settings.primeSessionRoots);
+  return [...new Set([`${home}/.pi/agent/sessions`, `${home}/.bb/pi-bridge-sessions`,
+    ...configuredRoots(settings.piSessionRoots, home).filter((root) =>
+      root !== `${home}/.prime/agent` && !resolvedPrimeRoots.includes(root))])];
+}
+
 export function jsonAgentRoots(home: string, agentId: HostJsonAgentId, settings: CollectorSettings) {
   if (agentId === "codex") {
     const homes = [...new Set([`${home}/.codex`, ...configuredRoots(settings.codexHomes ?? "", home)])];
     return homes.flatMap((root) => [`${root}/sessions`, `${root}/archived_sessions`]);
   }
-  const resolvedPrimeRoots = primeRoots(home, settings.primeSessionRoots);
+  if (agentId === "pi") {
+    const [standard, ...others] = piSourceRoots(home, settings);
+    return [standard, `${home}/.bb/plugins/provider-pi/bridge-data/sessions`, ...others];
+  }
   return agentId === "claude" ? [`${home}/.claude/projects`]
     : agentId === "copilot" ? [`${home}/.copilot/session-state`]
     : agentId === "dsh" ? [`${home}/.dsh/sessions`]
@@ -581,11 +593,7 @@ export function jsonAgentRoots(home: string, agentId: HostJsonAgentId, settings:
     : agentId === "grok" ? [`${home}/.grok/logs`]
     : agentId === "antigravity" ? [`${home}/.antigravity-acp/usage.jsonl`]
     : agentId === "thaura" ? [`${home}/.thaura/usage.jsonl`]
-    : agentId === "prime" ? resolvedPrimeRoots
-    : [`${home}/.pi/agent/sessions`, `${home}/.bb/pi-bridge-sessions`, ...configuredRoots(settings.piSessionRoots, home).filter((root) => {
-      const defaultPrimeAgentRoot = `${home}/.prime/agent`;
-      return root !== defaultPrimeAgentRoot && !resolvedPrimeRoots.includes(root);
-    })];
+    : primeRoots(home, settings.primeSessionRoots);
 }
 
 function historyStartDay(days = HISTORY_DAYS) {
@@ -644,9 +652,11 @@ async function syncJsonAgent(
       machineId: machine.id,
       machineName: machine.name,
     });
-    // Preserve the original Codex source identity as archive and custom roots
+    // Preserve the original Codex and Pi source identities as bridge and custom roots
     // are added, so reconciliation keeps history whose logs are no longer present.
-    const sourceRoots = agentId === "codex" ? [`${home}/.codex/sessions`] : roots;
+    const sourceRoots = agentId === "codex"
+      ? [`${home}/.codex/sessions`]
+      : agentId === "pi" ? piSourceRoots(home, settings) : roots;
     const sourceId = opaqueId(machine.id, agentId, "host-json-scan-v1", ...sourceRoots);
     const complete = scan.failureCount === 0;
     const revision = (db.prepare("SELECT scan_revision revision FROM usage_sources WHERE source_id=?")
@@ -1090,12 +1100,16 @@ export function loadStoredOpenCodeGoLimits(
 // of it. This query only bounds retention -- it fetches one extra day of slack
 // and the dashboard applies the exact range in the viewer's timezone.
 export function dashboardRecordsSql() {
+  const modelName = "lower(trim(model))";
+  const routedModel = `CASE WHEN ${modelName} LIKE 'openai/%' THEN substr(${modelName}, 8) ELSE ${modelName} END`;
+  const modelId = `CASE WHEN model_provider_id='openai' AND (${routedModel}) GLOB 'codex/gpt-*'
+    AND instr(substr((${routedModel}), 7), '/')=0 THEN substr((${routedModel}), 7) ELSE model END`;
   return `WITH canonical AS (
       SELECT e.*, MIN(s.machine_id) machine_id FROM usage_events e
       JOIN usage_event_sources es ON es.event_key=e.event_key JOIN usage_sources s ON s.source_id=es.source_id
       GROUP BY e.event_key
     ) SELECT day, provider_id agentId, provider_name agentName,
-    model_provider_id modelProviderId, model_provider_name modelProviderName, machine_id machineId, model, project,
+    model_provider_id modelProviderId, model_provider_name modelProviderName, machine_id machineId, ${modelId} model, project,
     SUM(cost_usd) costUsd,
     SUM(CASE WHEN pricing_status='unknown' THEN processed_tokens ELSE 0 END) unknownPricedTokens,
     CASE WHEN COUNT(logged_cost_usd)=0 THEN NULL ELSE SUM(logged_cost_usd) END loggedCostUsd,
@@ -1110,7 +1124,7 @@ export function dashboardRecordsSql() {
     SUM(uncached_input_tokens) uncachedInputTokens, SUM(output_tokens) outputTokens
     FROM canonical WHERE day >= date('now', 'localtime', '-${DASHBOARD_HISTORY_DAYS} days')
     AND NOT (provider_id='claude' AND model='<synthetic>' AND processed_tokens=0)
-    GROUP BY day, provider_id, model_provider_id, machine_id, model, project ORDER BY day`;
+    GROUP BY day, provider_id, model_provider_id, machine_id, ${modelId}, project ORDER BY day`;
 }
 
 function abortableDelay(ms: number, signal: AbortSignal) {

@@ -18,7 +18,7 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { jsonAgentCommand, devinCommand, kilocodeCommand, syncGrokLimits, loadCodexResetCredits } = await import("../dist/server.js");
+const { jsonAgentCommand, jsonAgentRoots, devinCommand, kilocodeCommand, syncGrokLimits, loadCodexResetCredits } = await import("../dist/server.js");
 hooks.deregister();
 
 test("production host bundle runs the shipped custom adapter example", async (t) => {
@@ -125,6 +125,48 @@ test("production JSON commands scan logs and reuse the metadata cache", (t) => {
   const cached = scan(run(command, home));
   assert.equal(cached.reusedFileCount, 1);
   assert.deepEqual(cached.rows, first.rows);
+});
+
+test("production Pi scan uses the active enrolled machine's bridge and counts adopted sessions once", async (t) => {
+  const { default: host } = await import("../dist/host.js");
+  const home = temporaryHome(t);
+  const plugins = join(home, ".bb-machines", "user's machine", "plugins");
+  const legacy = join(home, ".bb", "pi-bridge-sessions");
+  const bridge = join(plugins, "provider-pi", "bridge-data", "sessions");
+  const other = join(home, ".bb-machines", "other", "plugins", "provider-pi", "bridge-data", "sessions");
+  for (const dir of [legacy, bridge, other]) mkdirSync(dir, { recursive: true });
+  const message = input => JSON.stringify({ type: "message", timestamp: "2026-09-24T12:00:00Z",
+    message: { role: "assistant", provider: "test", model: "test", usage: { input } } });
+  writeFileSync(join(legacy, "thread.jsonl"), message(200));
+  writeFileSync(join(bridge, "thread.jsonl"), [message(200), message(50)].join("\n"));
+  writeFileSync(join(bridge, "fresh.jsonl"), message(10));
+  writeFileSync(join(other, "unrelated.jsonl"), message(500));
+  const roots = jsonAgentRoots(home, "pi", { piSessionRoots: "", primeSessionRoots: "" });
+  const command = jsonAgentCommand({ agentId: "pi", roots, cachePath: join(home, "pi.json"), sinceDay: "2026-09-01" });
+  const result = await host.handlers.run({ command }, {
+    experimental_paths: { dataDir: join(plugins, "usage", "host-data"), tempDir: home }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(result.exitCode, 0);
+  const usage = scan(result.output);
+  assert.equal(usage.failureCount, 0);
+  assert.equal(usage.fileCount, 2);
+  assert.equal(usage.rows[0].uncachedInputTokens, 260);
+  assert.ok(!readFileSync(join(home, "pi.json"), "utf8").includes(home));
+
+  // Two daemons can share HOME and therefore the same Pi cache. A partial
+  // scan on the second daemon must never recover the first daemon's files.
+  const standard = join(home, ".pi", "agent", "sessions");
+  mkdirSync(dirname(standard), { recursive: true });
+  symlinkSync(standard, standard);
+  const otherDataDir = join(home, ".bb-machines", "other", "plugins", "usage", "host-data");
+  const second = await host.handlers.run({ command }, {
+    experimental_paths: { dataDir: otherDataDir, tempDir: home }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(second.exitCode, 0);
+  const partial = scan(second.output);
+  assert.equal(partial.failureCount, 1);
+  // The shared legacy file (200) plus the second machine's own file (500).
+  assert.equal(partial.rows[0].uncachedInputTokens, 700);
 });
 
 test("production JSON commands accept absent roots for every JSON agent", (t) => {

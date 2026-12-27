@@ -147,6 +147,7 @@ describe("JSON agent roots", () => {
   it("includes the bb pi provider bridge session directory by default", () => {
     expect(jsonAgentRoots("/home/user", "pi", { piSessionRoots: "", primeSessionRoots: "" })).toEqual([
       "/home/user/.pi/agent/sessions",
+      "/home/user/.bb/plugins/provider-pi/bridge-data/sessions",
       "/home/user/.bb/pi-bridge-sessions",
     ]);
   });
@@ -157,6 +158,7 @@ describe("JSON agent roots", () => {
       primeSessionRoots: "/data/prime/sessions",
     })).toEqual([
       "/home/user/.pi/agent/sessions",
+      "/home/user/.bb/plugins/provider-pi/bridge-data/sessions",
       "/home/user/.bb/pi-bridge-sessions",
       "/data/pi",
     ]);
@@ -2055,13 +2057,13 @@ describe("retained usage through the real sync path", () => {
   // Drives the unmodified plugin factory end-to-end through its public sync()
   // RPC (like the Antigravity regression test above); the mutable `state`
   // object lets each subsequent sync serve a different pi scan.
-  async function bootHarness(state: { rows: Array<Record<string, unknown>>; failureCount: number; codexHomes?: string; codexProfileHomes?: string; homes?: Array<{ homeTag: string; account: string }> }, targetAgent = "pi") {
+  async function bootHarness(state: { rows: Array<Record<string, unknown>>; failureCount: number; codexHomes?: string; codexProfileHomes?: string; piSessionRoots?: string; homes?: Array<{ homeTag: string; account: string }> }, targetAgent = "pi") {
     const db = new Database(":memory:");
     let handlers: { sync: () => unknown; dashboard: () => Promise<{ sync: { running: boolean } }> } | undefined;
     const bb = {
       settings: { define: vi.fn(() => ({ get: async () => ({
         codexHomes: state.codexHomes ?? "", codexProfileHomes: state.codexProfileHomes ?? "",
-        piSessionRoots: "", primeSessionRoots: "",
+        piSessionRoots: state.piSessionRoots ?? "", primeSessionRoots: "",
       }) })) },
       cli: { register: vi.fn() },
       storage: {
@@ -2177,6 +2179,77 @@ describe("retained usage through the real sync path", () => {
       state.rows = [];
       await syncAgain();
       expect(totals(db)).toEqual({ count: 3, tokens: 4500, cost: 4.5 });
+    } finally { db.close(); }
+  });
+
+  it.each([
+    { label: "default roots", piSessionRoots: "", expectedLegacyRoots: ["/home/user/.pi/agent/sessions", "/home/user/.bb/pi-bridge-sessions"] },
+    { label: "custom piSessionRoots", piSessionRoots: "/data/pi", expectedLegacyRoots: ["/home/user/.pi/agent/sessions", "/home/user/.bb/pi-bridge-sessions", "/data/pi"] },
+    {
+      label: "bridge already configured after another root",
+      piSessionRoots: "/data/pi;~/.bb/plugins/provider-pi/bridge-data/sessions;~/.bb/pi-bridge-sessions",
+      expectedLegacyRoots: ["/home/user/.pi/agent/sessions", "/home/user/.bb/pi-bridge-sessions", "/data/pi",
+        "/home/user/.bb/plugins/provider-pi/bridge-data/sessions"],
+    },
+  ])("preserves the existing Pi source and missing history across the bridge-data root upgrade ($label)", async ({ piSessionRoots, expectedLegacyRoots }) => {
+    setPricingCatalog(catalog(1000), "pi-bridge-v1");
+    const state = { rows: [piRow({ project: "bridge-project" })], failureCount: 0, piSessionRoots };
+    const { db, syncAgain } = await bootHarness(state, "pi");
+    try {
+      const legacySourceId = createHash("sha256")
+        .update(["host-1", "pi", "host-json-scan-v1", ...expectedLegacyRoots].join("\0")).digest("hex");
+      expect(db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='pi'").all())
+        .toEqual([{ id: legacySourceId }]);
+      // Simulate a historical Pi event from a deleted log attached to the pre-upgrade source.
+      const historicalKey = "pi:host-1:2026-08-01:openai:gpt-test:deleted-log:estimate";
+      db.prepare(`INSERT INTO usage_events (event_key, timestamp, day, provider_id, provider_name, model, cost_usd, cache_savings_usd,
+        processed_tokens, cached_input_tokens, cache_write_tokens, uncached_input_tokens, output_tokens, model_provider_id,
+        model_provider_name, logged_cost_usd, pricing_status, project)
+        VALUES (?, '2026-08-01T00:00:00Z', '2026-08-01', 'pi', 'Pi', 'gpt-test', 1.5, 0, 1500, 0, 0, 1000, 500, 'openai', 'OpenAI', NULL, 'models-dev-exact', 'deleted-log')`).run(historicalKey);
+      db.prepare("INSERT INTO usage_event_sources (event_key, source_id) VALUES (?, ?)").run(historicalKey, legacySourceId);
+
+      state.rows = [piRow({ project: "bridge-project-2" })];
+      await syncAgain();
+      expect(totals(db)).toEqual({ count: 3, tokens: 4500, cost: 4.5 });
+      expect(db.prepare("SELECT source_id id FROM usage_sources WHERE provider_id='pi'").all())
+        .toEqual([{ id: legacySourceId }]);
+      expect(db.prepare("SELECT DISTINCT source_id id FROM usage_event_sources").all()).toEqual([{ id: legacySourceId }]);
+    } finally { db.close(); }
+  });
+
+  it("merges routed Codex models and reprices retained history without changing event identities", async () => {
+    setPricingCatalog(catalog(1000), "codex-model-prefix-v1");
+    const rows = [piRow(), piRow({ model: "codex/gpt-test" }), piRow({ model: " Codex/GPT-Test " }),
+      piRow({ model: "openai/codex/gpt-test" }), piRow({ model: "other/gpt-test" }), piRow({ model: "group/smart-split" }),
+      piRow({ modelProviderId: "group", model: "codex/gpt-test" }),
+      piRow({ modelProviderId: "cliproxy", model: "codex/gpt-test" })];
+    const state = { rows, failureCount: 0 };
+    const { db, syncAgain } = await bootHarness(state, "codex");
+    try {
+      const keys = db.prepare("SELECT event_key FROM usage_events ORDER BY event_key").all();
+      db.prepare("UPDATE usage_events SET cost_usd=0, pricing_status='unknown' WHERE model='codex/gpt-test'").run();
+      const before = db.prepare(dashboardRecordsSql()).all();
+      expect(before).toEqual(expect.arrayContaining([
+        expect.objectContaining({ model: "gpt-test", processedTokens: 6000, unknownPricedTokens: 1500 }),
+        expect.objectContaining({ model: "other/gpt-test", processedTokens: 1500 }),
+        expect.objectContaining({ model: "group/smart-split", processedTokens: 1500 }),
+      ]));
+      expect(before).toHaveLength(5);
+      for (const provider of ["group", "cliproxy"]) {
+        expect(before).toEqual(expect.arrayContaining([
+          expect.objectContaining({ modelProviderId: provider, model: "codex/gpt-test", pricingStatus: "unknown" }),
+        ]));
+      }
+      state.rows = [];
+      await syncAgain();
+      expect(db.prepare(dashboardRecordsSql()).all()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ model: "gpt-test", processedTokens: 6000, costUsd: 6, unknownPricedTokens: 0 }),
+      ]));
+      expect(db.prepare("SELECT event_key FROM usage_events ORDER BY event_key").all()).toEqual(keys);
+      state.rows = rows;
+      await syncAgain();
+      expect(db.prepare("SELECT SUM(processed_tokens) tokens FROM usage_events").get()).toEqual({ tokens: 12000 });
+      expect(db.prepare("SELECT event_key FROM usage_events ORDER BY event_key").all()).toEqual(keys);
     } finally { db.close(); }
   });
 
