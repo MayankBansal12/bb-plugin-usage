@@ -10,6 +10,7 @@ export default experimental_defineHostEntry({
     custom: (input, context) => runCustomAdapter(input.adapter, input.since, context.signal),
     run: (input, context) => runShellCommand(input.command, {
       tempDir: context.experimental_paths.tempDir,
+      dataDir: context.experimental_paths.dataDir,
       signal: context.signal,
     }),
   },

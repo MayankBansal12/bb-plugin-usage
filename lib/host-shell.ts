@@ -2,7 +2,7 @@ import { experimental_execHostFile, experimental_spawnHostProcess } from "@get-b
 import { randomUUID } from "node:crypto";
 import { realpath, rm, writeFile } from "node:fs/promises";
 import { constants, homedir } from "node:os";
-import { isAbsolute, join, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { HOST_COMMAND_OUTPUT_MAX_BYTES } from "./host-contract";
 import { CUSTOM_OUTPUT_MAX_BYTES, CUSTOM_TIMEOUT_MS, customSourceInput, parseCustomEvents } from "./custom-usage-contract";
 
@@ -10,7 +10,7 @@ export type HostShellResult =
   | { status: "exited"; exitCode: number; output: string }
   | { status: "output-limit" };
 
-type HostShellOptions = { tempDir: string; signal: AbortSignal };
+type HostShellOptions = { tempDir: string; dataDir?: string; signal: AbortSignal };
 
 const WINDOWS_SHELL_MISSING = "__BB_USAGE_ERROR__:Git for Windows (sh.exe) is required to collect usage on Windows.";
 
@@ -49,6 +49,14 @@ export async function runShellCommand(command: string, options: HostShellOptions
   const windows = process.platform === "win32";
   let shell = "/bin/sh";
   let script = `${command}\n`;
+  // The enrolled daemon can live outside ~/.bb. Resolve its sibling plugin
+  // on the host, without listing other machines or sending paths to the server.
+  const { dataDir } = options;
+  const plugins = dataDir && dirname(dirname(dataDir));
+  if (dataDir && plugins && basename(plugins) === "plugins" && basename(dataDir) === "host-data") {
+    const sessions = join(plugins, "provider-pi", "bridge-data", "sessions");
+    script = `export BB_USAGE_PI_BRIDGE_DIR=${shellQuote(sessions)}\n${script}`;
+  }
   if (windows) {
     const windowsShell = await gitForWindowsShell();
     if (!windowsShell) return { status: "exited", exitCode: 127, output: `${WINDOWS_SHELL_MISSING}\n` };
