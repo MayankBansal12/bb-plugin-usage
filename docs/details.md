@@ -97,7 +97,7 @@ sources directly.
 - Kilo Code: `~/.local/share/kilo/kilo.db` — the Kilo CLI's SQLite session store, opened read-only (`$XDG_DATA_HOME` and `APPDATA` are honored). Kilo Code runs in BB through the `kilocode` provider. Its database is the only Kilo Code source: `~/.kilocode/usage.jsonl` is deliberately not scanned, so a bridge-written log cannot double-count turns the database already reports
 - FX: `~/.fx/usage.jsonl`
 - Grok Agent: `~/.grok/logs/unified.jsonl`
-- Pi: `~/.pi/agent/sessions/**/*.jsonl`, plus optional extra roots in plugin settings
+- Pi: `~/.pi/agent/sessions/**/*.jsonl`, `~/.bb/pi-bridge-sessions`, `~/.bb/plugins/provider-pi/bridge-data/sessions`, and the active bb machine’s provider-pi bridge directory. Resumed sessions copied from the legacy directory count once on new scans. You can add other session directories in plugin settings. If you previously tracked both copies manually, historical totals may still include duplicates because Usage preserves counts from deleted logs.
 - Prime Agent: root sessions in `~/.prime/agent/sessions/*.jsonl` and recursive-agent sessions under `~/.prime/agent/session-artifacts/**/*.jsonl`, plus optional custom session directories in plugin settings
 - OpenCode: assistant-message usage from the last 90 days, recorded by `opencode db` (v1) or the read-only local database (v2)
 - Antigravity: `~/.antigravity-acp/usage.jsonl`, written by the `bb-plugin-antigravity-acp` provider bridge (the `agy` CLI has no session log of its own in a stable, parseable shape, so the bridge is the source of truth, one line per turn it runs)

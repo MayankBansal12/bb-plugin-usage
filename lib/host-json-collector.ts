@@ -720,6 +720,25 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       : [...rows.values()];
   }
 
+  const roots = new Set(input.agentId === "pi" ? input.roots.map(root => path.normalize(root)) : input.roots);
+  const piBridgeDirs = new Set<string>();
+  if (input.agentId === "pi") {
+    const legacy = [...roots].find(root =>
+      path.basename(root) === "pi-bridge-sessions" && path.basename(path.dirname(root)) === ".bb");
+    if (legacy) {
+      const active = process.env.BB_USAGE_PI_BRIDGE_DIR;
+      if (active && path.isAbsolute(active)) piBridgeDirs.add(path.normalize(active));
+      piBridgeDirs.add(path.join(path.dirname(legacy), "plugins", "provider-pi", "bridge-data", "sessions"));
+      piBridgeDirs.add(legacy);
+      for (const dir of piBridgeDirs) roots.add(dir);
+    }
+  }
+  // One HOME can serve multiple enrolled daemons. Known file paths can
+  // reuse v5 entries, but anonymous cache recovery needs the same scan roots.
+  const piScope = input.agentId === "pi"
+    ? crypto.createHash("sha256").update(JSON.stringify([...roots].sort())).digest("hex")
+    : undefined;
+  let recoverMissing = true;
   let cache: Cache = { version: cacheVersion, agentId: input.agentId, files: {} };
   try {
     const parsed = object(JSON.parse(await fs.promises.readFile(input.cachePath, "utf8")));
@@ -729,6 +748,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
       for (const [sourceId, entry] of Object.entries(parsedFiles)) {
         if (validCacheEntry(entry)) files[sourceId] = entry;
       }
+      recoverMissing = piScope === undefined || parsed.piScope === piScope;
       cache = { version: cacheVersion, agentId: input.agentId, files };
     }
   } catch (error) {
@@ -736,7 +756,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
   }
 
   const discovered: string[] = [];
-  for (const root of new Set(input.roots)) await walk(root, discovered);
+  for (const root of roots) await walk(root, discovered);
   const uniquePaths = [...new Set(discovered)].sort();
   if (input.agentId === "codex") {
     // The primary and existing Extra Codex homes remain one account with
@@ -875,7 +895,51 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     return current;
   }
 
+  // provider-pi copies a resumed thread into bridge-data under the same
+  // filename. Select one snapshot across live files and cache recovery, in
+  // either direction. Only direct children of bb's bridge directories pair.
+  const piFiles = new Set(piBridgeDirs.size ? uniquePaths.filter(file => piBridgeDirs.has(path.dirname(file))) : []);
+  const piNames = new Set([...piFiles].map(file => path.basename(file)));
+  for (const name of piNames) {
+    let selected: { id: string; entry: CacheEntry; reused: boolean } | undefined;
+    for (const dir of piBridgeDirs) {
+      const file = path.join(dir, name);
+      const id = crypto.createHash("sha256").update(file).digest("hex");
+      const prior = cache.files[id];
+      // Never let the general recovery pass add another copy of this thread.
+      delete cache.files[id];
+      if (selected?.entry.rows.length) {
+        // A configured alias can point at the skipped copy. Reserve its
+        // inode so the ordinary scan cannot count the same file again.
+        if (piFiles.has(file)) {
+          const stat = await fs.promises.stat(file).catch(() => undefined);
+          if (stat) seenFiles.add(`${stat.dev}:${stat.ino}`);
+        }
+        continue;
+      }
+      let entry: CacheEntry | undefined;
+      if (piFiles.has(file)) {
+        try {
+          entry = await readEntry(file, prior);
+        } catch {
+          failures.push("A Pi bridge log could not be read.");
+          entry = prior;
+        }
+      } else if (discoveryFailed) {
+        entry = prior;
+      }
+      if (entry && (!selected || entry.rows.length)) selected = { id, entry, reused: entry === prior };
+    }
+    if (!selected) continue;
+    nextFiles[selected.id] = selected.entry;
+    fileCount++;
+    if (selected.reused) reusedFileCount++;
+    else changedFileCount++;
+    for (const row of selected.entry.rows) add(allRows, row);
+  }
+
   for (const filePath of uniquePaths) {
+    if (piFiles.has(filePath)) continue;
     const sourcePath = input.agentId === "dsh" ? path.join(path.dirname(filePath), v3Name) : filePath;
     const v4Path = input.agentId === "dsh" ? path.join(path.dirname(filePath), v4Name) : undefined;
     if (v4Path && path.basename(filePath) === v3Name && dshPaths.has(v4Path)) continue;
@@ -923,7 +987,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     }
   }
 
-  if (discoveryFailed) {
+  if (discoveryFailed && recoverMissing) {
     for (const [sourceId, prior] of Object.entries(cache.files)) {
       if (nextFiles[sourceId] || !Array.isArray(prior.rows) || !prior.rows.every(validRow)) continue;
       nextFiles[sourceId] = prior;
@@ -940,6 +1004,7 @@ async function hostJsonCollector(encodedInput: string, dependencies: CollectorDe
     await fs.promises.writeFile(temporaryPath, JSON.stringify({
       version: cacheVersion,
       agentId: input.agentId,
+      piScope,
       files: nextFiles,
     }), { encoding: "utf8", mode: 0o600 });
     await fs.promises.rename(temporaryPath, input.cachePath);

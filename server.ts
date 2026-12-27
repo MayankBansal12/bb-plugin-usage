@@ -568,12 +568,24 @@ function reconcileMachines(db: Database, machineIds: string[]) {
   })();
 }
 
+// Keep the pre-bridge root order for source identity, including a bridge
+// directory that the user already added explicitly in Pi settings.
+function piSourceRoots(home: string, settings: CollectorSettings) {
+  const resolvedPrimeRoots = primeRoots(home, settings.primeSessionRoots);
+  return [...new Set([`${home}/.pi/agent/sessions`, `${home}/.bb/pi-bridge-sessions`,
+    ...configuredRoots(settings.piSessionRoots, home).filter((root) =>
+      root !== `${home}/.prime/agent` && !resolvedPrimeRoots.includes(root))])];
+}
+
 export function jsonAgentRoots(home: string, agentId: HostJsonAgentId, settings: CollectorSettings) {
   if (agentId === "codex") {
     const homes = [...new Set([`${home}/.codex`, ...configuredRoots(settings.codexHomes ?? "", home)])];
     return homes.flatMap((root) => [`${root}/sessions`, `${root}/archived_sessions`]);
   }
-  const resolvedPrimeRoots = primeRoots(home, settings.primeSessionRoots);
+  if (agentId === "pi") {
+    const [standard, ...others] = piSourceRoots(home, settings);
+    return [standard, `${home}/.bb/plugins/provider-pi/bridge-data/sessions`, ...others];
+  }
   return agentId === "claude" ? [`${home}/.claude/projects`]
     : agentId === "copilot" ? [`${home}/.copilot/session-state`]
     : agentId === "dsh" ? [`${home}/.dsh/sessions`]
@@ -581,11 +593,7 @@ export function jsonAgentRoots(home: string, agentId: HostJsonAgentId, settings:
     : agentId === "grok" ? [`${home}/.grok/logs`]
     : agentId === "antigravity" ? [`${home}/.antigravity-acp/usage.jsonl`]
     : agentId === "thaura" ? [`${home}/.thaura/usage.jsonl`]
-    : agentId === "prime" ? resolvedPrimeRoots
-    : [`${home}/.pi/agent/sessions`, `${home}/.bb/pi-bridge-sessions`, ...configuredRoots(settings.piSessionRoots, home).filter((root) => {
-      const defaultPrimeAgentRoot = `${home}/.prime/agent`;
-      return root !== defaultPrimeAgentRoot && !resolvedPrimeRoots.includes(root);
-    })];
+    : primeRoots(home, settings.primeSessionRoots);
 }
 
 function historyStartDay(days = HISTORY_DAYS) {
@@ -644,9 +652,11 @@ async function syncJsonAgent(
       machineId: machine.id,
       machineName: machine.name,
     });
-    // Preserve the original Codex source identity as archive and custom roots
+    // Preserve the original Codex and Pi source identities as bridge and custom roots
     // are added, so reconciliation keeps history whose logs are no longer present.
-    const sourceRoots = agentId === "codex" ? [`${home}/.codex/sessions`] : roots;
+    const sourceRoots = agentId === "codex"
+      ? [`${home}/.codex/sessions`]
+      : agentId === "pi" ? piSourceRoots(home, settings) : roots;
     const sourceId = opaqueId(machine.id, agentId, "host-json-scan-v1", ...sourceRoots);
     const complete = scan.failureCount === 0;
     const revision = (db.prepare("SELECT scan_revision revision FROM usage_sources WHERE source_id=?")
