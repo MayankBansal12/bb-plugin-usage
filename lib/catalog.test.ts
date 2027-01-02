@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { activateCachedCatalog, refreshCatalog } from "./catalog";
-import { pricingVersion, resetPricingCatalog, priceFor } from "./pricing";
+import { pricingRevision, resetPricingCatalog, priceFor } from "./pricing";
 
 type Row = { revision?: string; fetchedAt?: string; data?: string };
 
@@ -33,16 +33,18 @@ describe("models.dev catalog refresh", () => {
   });
 
   it("refetches a stale catalog and prices a newly added model", async () => {
+    const previousRevision = pricingRevision();
     const oldPayload = JSON.stringify({ openai: { name: "OpenAI", models: {} } });
     const db = fakeDb({ revision: "models.dev@2026-08-01T00:00:00.000Z", fetchedAt: "2026-08-01T00:00:00.000Z", data: oldPayload });
     const fetchImpl = vi.fn(async () => jsonResponse);
     const revision = await refreshCatalog(db, fetchImpl as unknown as typeof fetch);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(revision).toMatch(new RegExp(`^models\\.dev@${new Date().toISOString().slice(0, 10)}`));
     expect(db.saved).toHaveLength(1);
-    expect(pricingVersion()).not.toBe(new Date().toISOString().slice(0, 10));
+    expect(revision).toBe(`models.dev@${db.saved[0]!.fetchedAt}`);
+    expect(revision).not.toBe(previousRevision);
+    expect(pricingRevision()).toBe(previousRevision);
     activateCachedCatalog(fakeDb(db.saved[0]));
-    expect(pricingVersion()).toBe(new Date().toISOString().slice(0, 10));
+    expect(pricingRevision()).toBe(revision);
   });
 
   it("keeps the revision when a stale catalog has not changed", async () => {
