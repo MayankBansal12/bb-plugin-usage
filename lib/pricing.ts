@@ -32,6 +32,13 @@ function activeProviders() {
   return activeCatalog?.providers ?? catalog;
 }
 
+function pricingProvider(providers: Record<string, CatalogProvider>, id: string) {
+  if (Object.hasOwn(providers, id)) return providers[id];
+  // The old Kimi plan used api.kimi.com. Keep its ID in collector event keys
+  // and follow the catalog rename only when looking up prices.
+  if (id === "kimi-for-coding") return providers["kimi-code-plan-cn"];
+}
+
 const providerAliases: Record<string, string> = {
   "openai-codex": "openai",
   bedrock: "amazon-bedrock",
@@ -159,7 +166,7 @@ function matchViaFirstParty(modelIds: string[]): PricingResult | typeof AMBIGUOU
   for (const modelId of modelIds) {
     const matches: PricingResult[] = [];
     for (const vendorId of firstPartyProviders) {
-      const vendor = providers[vendorId];
+      const vendor = pricingProvider(providers, vendorId);
       if (vendor) {
         const match = matchWithinProvider(vendorId, vendor, modelId);
         // Attribution is inferred rather than reported, hence alias status.
@@ -223,7 +230,7 @@ function lookupPricing(rawProviderId: string, model: string): PricingResult {
     model = model.trim().replace(/^(?:openai\/)?codex\/(gpt-[^/]+)$/i, (_match, id: string) => id.toLowerCase());
   }
   const providers = activeProviders();
-  const provider = Object.hasOwn(providers, modelProviderId) ? providers[modelProviderId] : undefined;
+  const provider = pricingProvider(providers, modelProviderId);
   if (provider) {
     const match = matchWithinProvider(modelProviderId, provider, model);
     if (match) return match;

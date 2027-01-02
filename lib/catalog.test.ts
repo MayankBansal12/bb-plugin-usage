@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { activateCachedCatalog, refreshCatalog } from "./catalog";
-import { pricingVersion, resetPricingCatalog, priceFor } from "./pricing";
+import { pricingRevision, resetPricingCatalog, priceFor } from "./pricing";
 
 type Row = { revision?: string; fetchedAt?: string; data?: string };
 
@@ -19,7 +19,10 @@ function fakeDb(initial: Row | undefined, saved: Row[] = []) {
 const payload = JSON.stringify({ openai: { name: "OpenAI", models: { "gpt-test-model": { id: "gpt-test-model", cost: { input: 1, output: 2 } } } } });
 const jsonResponse = { ok: true, text: async () => payload } as unknown as Response;
 
-afterEach(() => resetPricingCatalog());
+afterEach(() => {
+  vi.useRealTimers();
+  resetPricingCatalog();
+});
 
 describe("models.dev catalog refresh", () => {
   it("reuses a fresh cached catalog without fetching", async () => {
@@ -33,16 +36,19 @@ describe("models.dev catalog refresh", () => {
   });
 
   it("refetches a stale catalog and prices a newly added model", async () => {
+    const fetchedAt = "2026-08-15T12:00:00.000Z";
+    vi.setSystemTime(new Date(fetchedAt));
     const oldPayload = JSON.stringify({ openai: { name: "OpenAI", models: {} } });
     const db = fakeDb({ revision: "models.dev@2026-08-01T00:00:00.000Z", fetchedAt: "2026-08-01T00:00:00.000Z", data: oldPayload });
     const fetchImpl = vi.fn(async () => jsonResponse);
     const revision = await refreshCatalog(db, fetchImpl as unknown as typeof fetch);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(revision).toMatch(new RegExp(`^models\\.dev@${new Date().toISOString().slice(0, 10)}`));
-    expect(db.saved).toHaveLength(1);
-    expect(pricingVersion()).not.toBe(new Date().toISOString().slice(0, 10));
+    expect(revision).toBe(`models.dev@${fetchedAt}`);
+    expect(db.saved).toEqual([{ revision, fetchedAt, data: payload }]);
+    expect(priceFor("openai", "gpt-test-model")).toBeNull();
     activateCachedCatalog(fakeDb(db.saved[0]));
-    expect(pricingVersion()).toBe(new Date().toISOString().slice(0, 10));
+    expect(pricingRevision()).toBe(revision);
+    expect(priceFor("openai", "gpt-test-model")).toEqual({ input: 1, cached: 1, cacheWrite: 1, output: 2 });
   });
 
   it("keeps the revision when a stale catalog has not changed", async () => {

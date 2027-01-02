@@ -13,6 +13,25 @@ describe("models.dev pricing", () => {
     expect(priceFor("anthropic", "claude-sonnet-5-20990101")).toEqual(priceFor("anthropic", "claude-sonnet-5"));
   });
 
+  it("keeps the legacy Kimi provider identity when pricing the renamed coding plan", () => {
+    expect(normalizeProviderId("kimi-for-coding")).toBe("kimi-for-coding");
+    expect(resolvePricing("kimi-for-coding", "k3")).toMatchObject({
+      modelProviderId: "kimi-for-coding", status: "models-dev-exact", price: { input: 0, output: 0 },
+    });
+    expect(resolvePricing("cliproxy", "k3")).toMatchObject({
+      modelProviderId: "kimi-for-coding", status: "models-dev-alias", price: { input: 0, output: 0 },
+    });
+  });
+
+  it("prefers an explicit legacy Kimi rate in a cached catalog", () => {
+    setPricingCatalog({
+      "kimi-for-coding": catalogProvider({ k3: { input: 1, output: 2 } }),
+      "kimi-code-plan-cn": catalogProvider({ k3: { input: 3, output: 4 } }),
+    }, "cached");
+    expect(priceFor("kimi-for-coding", "k3")?.input).toBe(1);
+    expect(priceFor("kimi-code-plan-cn", "k3")?.input).toBe(3);
+  });
+
   it("does not assign an unrelated fallback price to unknown models", () => {
     expect(priceFor("custom-local", "unreleased-model")).toBeNull();
     expect(resolvePricing("custom-local", "unreleased-model")).toMatchObject({ status: "unknown", price: null });
@@ -59,7 +78,7 @@ const proxyFixture = {
   deepseek: catalogProvider({ "deepseek-flash": { input: 0.14, output: 0.28 } }, "DeepSeek"),
   xai: catalogProvider({ "grok-4.6": { input: 3, output: 15 } }, "xAI"),
   alibaba: catalogProvider({ "qwen3.8": { input: 1, output: 4 }, "qwen3.8-max": { input: 2.4, output: 9.6 }, "qwen4-35b-a3b": { input: 2.4, output: 9.6 } }, "Alibaba"),
-  "kimi-for-coding": catalogProvider({ k3: { input: 0.6, output: 2.5 } }, "Kimi for Coding"),
+  "kimi-code-plan-cn": catalogProvider({ k3: { input: 0.6, output: 2.5 } }, "Kimi For Coding (kimi.com)"),
   "reseller-a": catalogProvider({ "exclusive-model": { input: 9, output: 9 }, "shared-model": { input: 9, output: 9 } }),
   "reseller-b": catalogProvider({ "shared-model": { input: 8, output: 8 } }),
 };
